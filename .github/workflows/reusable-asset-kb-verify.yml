@@ -45,6 +45,9 @@ jobs:
             tests/test_prefix_modulecatalog_runtime_links.py \
             tests/test_runtime_corpus_integrity.py
 
+      - name: Isolated learning candidate intake tests
+        run: python -B -m unittest discover -s tests -p 'test_learning_asset_*.py' -v
+
       - name: Node syntax gate
         run: node --check scripts/run_modulecatalog_reusable_export.mjs
 
@@ -227,6 +230,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Setup Python 3.13 for learning tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Isolated learning candidate intake tests on Windows
+        run: python -B -m unittest discover -s tests -p 'test_learning_asset_*.py' -v
 
       - name: Exercise Scheduled Task installer on Windows PowerShell
         shell: powershell
