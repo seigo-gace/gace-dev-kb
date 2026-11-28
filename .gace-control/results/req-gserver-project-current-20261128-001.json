@@ -1,0 +1,18 @@
+{
+  "schema_version": "gace.kb.chat-result.v1",
+  "request_id": "req-gserver-project-current-20261128-001",
+  "action": "search",
+  "status": "PASS",
+  "requested_by": "gpt-chat",
+  "requester_repository": "seigo-gace/G-ACEserver",
+  "requester_project": "Gserver",
+  "requester_change_unit": "GSR-S4-05",
+  "completed_at": "2026-11-28T01:11:10.834152Z",
+  "result": {
+    "query": "Gserver existing G-ACE Dev KB Current bridge read only MCP",
+    "mode": "hybrid",
+    "limit": 5,
+    "mcp_server": "mcp-vector-search",
+    "mcp_text": "Found 5 results for query: 'Gserver existing G-ACE Dev KB Current bridge read only MCP'\n\n## Result 1 (Score: 1.000)\n**File:** records\\0053-04a05afae8c7-fix.md\n**Lines:** 8-8\n**Code:**\n```text\nadapt MVS MCP server to MCP SDK 2.x\n```\n\n## Result 2 (Score: 1.000)\n**File:** records\\0053-04a05afae8c7-fix.md\n**Lines:** 12-12\n**Code:**\n```text\nadapt MVS MCP server to MCP SDK 2.x\n```\n\n## Result 3 (Score: 0.998)\n**File:** records\\0063-48f96ba1d5c5-documentation.md\n**Lines:** 8-8\n**Code:**\n```text\nrecord real MCP E2E pass and cross-repo gate source\n```\n\n## Result 4 (Score: 0.983)\n**File:** records\\0029-4912a442fc44-implementation.md\n**Lines:** 1-1\n**Code:**\n```text\n# add deterministic G-ACE repository knowledge adapter\n```\n\n## Result 5 (Score: 0.968)\n**File:** records\\0053-04a05afae8c7-fix.md\n**Lines:** 1-1\n**Code:**\n```text\n# adapt MVS MCP server to MCP SDK 2.x\n```\n"
+  }
+}
