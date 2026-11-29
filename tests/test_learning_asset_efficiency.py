@@ -196,3 +196,24 @@ class EfficiencyTests(unittest.TestCase):
             rows=store.get_original_review_batch(self.root,[good])
             self.assertEqual(fingerprint.call_count,1)
         self.assertFalse(rows[0]["execution_authorized"])
+
+    def test_gate_reuses_verified_metadata_and_keeps_receipt(self):
+        self.put(bundle())
+        self.put(bundle("0.4"))
+        expected=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")
+        trace=[]
+        original=store._connect
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);db.set_trace_callback(trace.append);return db
+        with patch.object(store,"_connect",side_effect=connect):
+            actual=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")
+        self.assertEqual(actual,expected)
+        self.assertFalse(any("SELECT a.metadata" in q for q in trace))
+        self.assertEqual(sum("SELECT asset_id,case_id,group_id,split,origin_sha,prompt_sha,metadata FROM assets" in q for q in trace),2)
+
+    def test_batch_rejects_changed_exclusion_policy(self):
+        self.put(bundle())
+        original=intake.excluded_digests()
+        with patch.object(intake,"excluded_digests",side_effect=[original,original,original|{"a"*64}]):
+            with self.assertRaisesRegex(LearningAssetContractError,"EXCLUSION_POLICY_CHANGED"):
+                store.get_candidate_batch(self.root,["debugai-v0.3:case-1"])

@@ -364,15 +364,11 @@ def stable_asset_identity(record):
     return sha(_dump(body).encode())
 
 
-def _snapshot_candidate_groups(db):
-    # Repeat isolation checks on the actual readback, not just on insertion.
-    # Dedup only exact identities, scenario groups and normalized prompt hash;
-    # semantic family evidence remains an independent verification requirement.
-    from learning_asset_original_intake import excluded_digests
-    excluded=tuple(sorted(excluded_digests()))
-    sql="SELECT a.metadata FROM assets a JOIN datasets d ON a.version=d.version WHERE d.archive_sha NOT IN ("+",".join("?" for _ in excluded)+") ORDER BY a.asset_id"
-    rows=db.execute(sql,excluded).fetchall()
-    records=[_json(r[0].encode()) for r in rows]
+def _snapshot_candidate_groups(records):
+    # Consume only metadata verified against the archive and SQLite ledger
+    # within the same read transaction. No second corpus query or JSON parse.
+    # Exact dedup is not independent semantic verification.
+    records=sorted(records,key=lambda r:r["learning_asset_id"])
     splits={}
     for r in records:
         keys=(("case",r["case_id"]),("scenario",r["example_group_id"]),
@@ -433,19 +429,23 @@ def audit_dataset_gate(root, target_model):
     db=_connect(root)
     try:
         db.execute("BEGIN")
-        receipts=[]
-        _audit_all(db, lambda manifest,records,digest: receipts.append(_candidate_registration_receipt(manifest,records,digest)), active_only=True)
-        group_audit=_snapshot_candidate_groups(db)
+        from learning_asset_original_intake import excluded_digests
+        excluded=tuple(sorted(excluded_digests()))
+        receipts=[];records=[]
+        def collect(manifest,rows,digest):
+            receipts.append(_candidate_registration_receipt(manifest,rows,digest))
+            records.extend(rows)
+        _audit_all(db,collect,active_only=True)
+        if tuple(sorted(excluded_digests()))!=excluded:
+            fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
+        group_audit=_snapshot_candidate_groups(records)
         candidates=[]; counts={}; unverified={"sft":0,"recovery":0}
         def exclude(code):counts[code]=counts.get(code,0)+1
-        from learning_asset_original_intake import excluded_digests
-        excluded=excluded_digests()
-        for raw,split,archive_sha in db.execute("SELECT a.metadata,a.split,d.archive_sha FROM assets a JOIN datasets d ON d.version=a.version ORDER BY a.asset_id"):
-            if archive_sha in excluded:
-                exclude("MASTER_SOURCE_EXCLUDED")
-                continue
-            record=_json(raw.encode())
-            if split!="train":
+        excluded_count=db.execute("SELECT COUNT(*) FROM assets a JOIN datasets d ON d.version=a.version WHERE d.archive_sha IN ("+",".join("?" for _ in excluded)+")",excluded).fetchone()[0]
+        if excluded_count:
+            counts["MASTER_SOURCE_EXCLUDED"]=excluded_count
+        for record in sorted(records,key=lambda r:r["learning_asset_id"]):
+            if record["split"]!="train":
                 exclude("EVALUATION_ISOLATED")
                 continue
             if record["provenance"]["kind"] not in ("sft","recovery"):
@@ -573,12 +573,13 @@ def _register_raw(root,raw,expected_sha):
             # and split isolation. Cross-version queries are meaningful only
             # when historical asset rows actually exist.
             historical=db.execute("SELECT 1 FROM assets LIMIT 1").fetchone() is not None
+            excluded_sql=",".join("?" for _ in excluded)
+            excluded_params=tuple(sorted(excluded))
             for r in records if historical else ():
                 case, group, split, origin, prompt = (r["case_id"],r["example_group_id"],r["split"],r["source_sha256"],r["provenance"]["prompt_sha256"])
                 # Existing pinned owner-approved originals keep their historical identity.
                 # New imports matching the excluded archive require lineage review.
-                excluded_sql=",".join("?" for _ in excluded)
-                if manifest.get("schema")!=SCHEMA and db.execute("SELECT 1 FROM assets a JOIN datasets d ON d.version=a.version WHERE d.archive_sha IN ("+excluded_sql+") AND (a.case_id=? OR a.group_id=? OR a.origin_sha=? OR a.prompt_sha=?) LIMIT 1",(*sorted(excluded),case,group,origin,prompt)).fetchone():
+                if manifest.get("schema")!=SCHEMA and db.execute("SELECT 1 FROM assets a JOIN datasets d ON d.version=a.version WHERE d.archive_sha IN ("+excluded_sql+") AND (a.case_id=? OR a.group_id=? OR a.origin_sha=? OR a.prompt_sha=?) LIMIT 1",(*excluded_params,case,group,origin,prompt)).fetchone():
                     fail("LEARNING_STORE_EXCLUDED_LINEAGE_REVIEW_REQUIRED")
                 if db.execute("SELECT 1 FROM assets WHERE (case_id=? AND (group_id<>? OR split<>?)) OR (group_id=? AND split<>?) OR (origin_sha=? AND (case_id<>? OR split<>? OR group_id<>?)) OR (prompt_sha=? AND split<>?) LIMIT 1", (case,group,split,group,split,origin,case,split,group,prompt,split)).fetchone():
                     fail("LEARNING_STORE_CROSS_VERSION_CONFLICT")
@@ -677,6 +678,8 @@ def _read_candidate_batch(root, asset_ids, *, include_local_review_payload=False
     db = _connect(root)
     try:
         db.execute("BEGIN")
+        from learning_asset_original_intake import excluded_digests
+        excluded=excluded_digests()
         requested = set(ids)
         verified_lines = {}
         verified_records = {}
@@ -695,6 +698,8 @@ def _read_candidate_batch(root, asset_ids, *, include_local_review_payload=False
             _audit_all(db, collect, active_only=True, on_train_row=capture)
         else:
             _audit_all(db, collect, active_only=True)
+        if excluded_digests()!=excluded:
+            fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
         rows=[_candidate_from_snapshot(db, asset_id, include_local_review_payload or projector is not None, verified_lines, verified_records) for asset_id in ids]
         if projector is None:
             return rows
