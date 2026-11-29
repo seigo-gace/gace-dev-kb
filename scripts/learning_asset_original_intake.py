@@ -4,7 +4,7 @@ Candidate storage only; source claims are not verified by registration.
 """
 import io, json, re, stat, zipfile, hashlib
 from pathlib import PurePosixPath
-from learning_asset_contract import SCHEMA_VERSION, assert_isolated_storage_allowed, validate_learning_bundle, LearningAssetContractError
+from learning_asset_contract import SCHEMA_VERSION, assert_isolated_storage_allowed, validate_learning_bundle, LearningAssetContractError, dev_label_fingerprints
 SCHEMA = "gace.kb.original-source-intake.v1"
 GENERIC_SCHEMA = "gace.kb.original-source-intake.v2"
 EXCLUDED_ARCHIVE_SHA = "c96907f0b9c70110c7697e6be76b26b6680bb210977f1881826167aa76e10643"
@@ -144,7 +144,7 @@ def build_generic(version,descriptors,members):
             info=zipfile.ZipInfo(name);info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,raw)
     return buf.getvalue()
 
-def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None):
+def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fingerprints=None):
     if not raw or len(raw)>32*1024*1024 or sha(raw)!=expected_sha: fail("ORIGINAL_ARCHIVE_HASH")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         infos=z.infolist();names=[i.filename for i in infos]
@@ -189,5 +189,7 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None):
                     on_train_row(r,line)
                 if on_family_prompt is not None and kind in ("sft","recovery","evaluation"):
                     on_family_prompt(r,normalized_prompt)
+                if on_dev_fingerprints is not None and split=="eval":
+                    on_dev_fingerprints(dev_label_fingerprints(row))
         validate_learning_bundle(records,expected_dataset_version=version)
         return manifest,records

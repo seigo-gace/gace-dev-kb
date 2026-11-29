@@ -162,3 +162,37 @@ class EfficiencyTests(unittest.TestCase):
         with patch.object(store,"_connect",side_effect=connect):
             self.put(bundle("0.4"))
         self.assertTrue(any("case_id=" in q and "group_id<>" in q for q in trace))
+
+    def test_dev_free_text_copy_is_held_across_versions_without_eval_payload(self):
+        secret="Unique synthetic evaluator instruction preserve the frozen receipt after rollback."
+        hidden="This distinct final answer is not inspected by the training projection."
+        def add(version,files):
+            blobs={};desc={}
+            for name,role,items in files:
+                raw="".join(json.dumps(x)+"\n" for x in items).encode()
+                blobs[name]=raw
+                desc[name]={"role":role,"source_id":"fixture","sha256":store.sha(raw),
+                            "bytes":len(raw),"count":len(items),"lineage_sha256":[]}
+            self.put(intake.build_generic(version,desc,blobs))
+        add("999.3.1",[("dev.jsonl","evaluation",[{"id":"dev-a","instruction":"Synthetic dev task","evaluation_points":[secret]}]),
+                        ("hold.jsonl","holdout",[{"id":"hold-a","instruction":"Synthetic holdout task","expected_answer":hidden}])])
+        add("999.3.2",[("train.jsonl","training_sft",[
+            {"id":"good","instruction":"Different fixture task","context":"Separate ordinary observation"},
+            {"id":"leak","instruction":"Other fixture task","context":"Observation: "+secret.upper()},
+            {"id":"holdout-only","instruction":"Third fixture task","context":hidden}])])
+        good="original-v999.3.2:good";bad="original-v999.3.2:leak"
+        from unittest.mock import patch
+        with patch.object(store,"_audit_all",wraps=store._audit_all) as audit:
+            result=store.get_original_review_batch(self.root,[good])
+            self.assertEqual(audit.call_count,1)
+        self.assertNotIn(secret,json.dumps(result))
+        with self.assertRaisesRegex(LearningAssetContractError,"DEV_LABEL_COPY") as exc:
+            store.get_original_review_batch(self.root,[good,bad])
+        self.assertNotIn(secret,str(exc.exception))
+        self.assertIn("Observation",store.get_candidate(self.root,bad,include_local_review_payload=True)["local_review_only"]["context"])
+        # This projection must not inspect FINAL labels: its absence of a
+        # DEV hit is explicitly not final leak clearance or execution approval.
+        with patch.object(intake,"dev_label_fingerprints",wraps=intake.dev_label_fingerprints) as fingerprint:
+            rows=store.get_original_review_batch(self.root,[good])
+            self.assertEqual(fingerprint.call_count,1)
+        self.assertFalse(rows[0]["execution_authorized"])

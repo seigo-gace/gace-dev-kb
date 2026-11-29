@@ -23,6 +23,7 @@ from learning_asset_contract import (
     ID_RE, MAX_ORIGIN_BYTES, SCHEMA_VERSION, LearningAssetContractError,
     assert_isolated_storage_allowed, validate_learning_bundle,
     assert_local_learning_execution_allowed, rights_readback_binding,
+    REVIEW_LABEL_FIELDS, iter_review_text, normalize_review_text, dev_label_fingerprints,
 )
 
 DATASET_NAME = "DebugAI Orchestration Distillation Dataset"
@@ -94,7 +95,7 @@ def _prompt(value: Any) -> str:
     return " ".join(value.casefold().split())
 
 
-def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None, on_family_prompt=None) -> tuple[dict, list[dict]]:
+def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None, on_family_prompt=None, on_dev_fingerprints=None) -> tuple[dict, list[dict]]:
     """Verify exact archive and manifest; derive metadata, never expose labels."""
     if not raw or len(raw) > MAX_ORIGIN_BYTES or sha(raw) != expected_sha.lower():
         fail("LEARNING_DATASET_ARCHIVE_SHA_OR_SIZE_INVALID")
@@ -179,6 +180,8 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None,
                 on_train_row(record, line)
             if on_family_prompt is not None and kind in ("sft","recovery","evaluation"):
                 on_family_prompt(record, normalized_prompt)
+            if on_dev_fingerprints is not None and split=="eval":
+                on_dev_fingerprints(dev_label_fingerprints(row))
     if (len(train_groups) != counts.get("unique_training_scenarios") or not pref_groups <= train_groups
         or [row for _, row in _jsonl(content[PROMPTS])] != eval_prompts):
         fail("LEARNING_DATASET_SPLIT_OR_PROMPT_MANIFEST_MISMATCH")
@@ -189,7 +192,7 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None,
     return manifest, records
 
 
-def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=None):
+def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=None, on_dev_fingerprints=None):
     from learning_asset_original_intake import SCHEMA, GENERIC_SCHEMA, inspect
     if len(raw) <= MAX_ORIGIN_BYTES and sha(raw) == expected_sha.lower():
         try:
@@ -198,10 +201,10 @@ def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=Non
                 if i.file_size <= 1024*1024:
                     manifest=_json(z.read(i))
                     if isinstance(manifest,dict) and manifest.get("schema") in (SCHEMA,GENERIC_SCHEMA):
-                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row,on_family_prompt=on_family_prompt)
+                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints)
         except (zipfile.BadZipFile,KeyError):
             pass
-    return _inspect_audited_bundle(raw,expected_sha,on_train_row=on_train_row,on_family_prompt=on_family_prompt)
+    return _inspect_audited_bundle(raw,expected_sha,on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints)
 
 
 def _real_dir(path: Path) -> Path:
@@ -311,7 +314,7 @@ def _check_store_structure(db):
         fail("LEARNING_STORE_INTEGRITY_FAILED")
 
 
-def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None, on_family_prompt=None):
+def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None, on_family_prompt=None, on_dev_fingerprints=None):
     """Audit all selected archives; reuse only exact bytes validated in this call.
 
     prevalidated is the private register operation's incoming inspected bundle,
@@ -325,13 +328,13 @@ def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on
         params=tuple(sorted(excluded_digests()))
         sql+=" WHERE archive_sha NOT IN ("+",".join("?" for _ in params)+")"
     for version, digest, raw, stored_manifest in db.execute(sql+" ORDER BY version",params):
-        if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None and on_family_prompt is None:
+        if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None and on_family_prompt is None and on_dev_fingerprints is None:
             manifest, records = prevalidated[3:]
-        elif on_train_row is not None or on_family_prompt is not None:
+        elif on_train_row is not None or on_family_prompt is not None or on_dev_fingerprints is not None:
             # Training rows or local family prompt features only. Holdout
             # payloads and evaluation answers are not passed to callbacks.
             # No result leaves the snapshot until archive and ledger checks pass.
-            manifest, records = inspect_bundle(raw, digest, on_train_row=on_train_row, on_family_prompt=on_family_prompt)
+            manifest, records = inspect_bundle(raw, digest, on_train_row=on_train_row, on_family_prompt=on_family_prompt, on_dev_fingerprints=on_dev_fingerprints)
         else:
             manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
@@ -650,8 +653,15 @@ def _candidate_from_snapshot(db, asset_id, include_local_review_payload, verifie
 
 
 def get_candidate_batch(root: Path, asset_ids, *, include_local_review_payload=False):
-    """Local review only. All-or-nothing reads from one audited SQLite snapshot.
-    No execution, export or rights grant. No persistent validation cache.
+    """Local review only. All-or-nothing reads from one audited SQLite snapshot."""
+    return _read_candidate_batch(root,asset_ids,include_local_review_payload=include_local_review_payload)
+
+
+def _read_candidate_batch(root, asset_ids, *, include_local_review_payload=False, projector=None):
+    """One audited snapshot for the raw local or protected projected view.
+
+    DEV fingerprints are derived only for protected projections and never
+    returned. This is not FINAL evaluation access or a grant to execute.
     """
     if not isinstance(asset_ids, (list, tuple)) or not asset_ids:
         fail("LEARNING_STORE_BATCH_IDS_INVALID")
@@ -673,11 +683,20 @@ def get_candidate_batch(root: Path, asset_ids, *, include_local_review_payload=F
             for record in records:
                 if record["learning_asset_id"] in requested:
                     verified_records[record["learning_asset_id"]]=record
-        if include_local_review_payload:
+        fingerprints=set()
+        if projector is not None:
+            _audit_all(db, collect, active_only=True, on_train_row=capture,
+                       on_dev_fingerprints=fingerprints.update)
+        elif include_local_review_payload:
             _audit_all(db, collect, active_only=True, on_train_row=capture)
         else:
             _audit_all(db, collect, active_only=True)
-        return [_candidate_from_snapshot(db, asset_id, include_local_review_payload, verified_lines, verified_records) for asset_id in ids]
+        rows=[_candidate_from_snapshot(db, asset_id, include_local_review_payload or projector is not None, verified_lines, verified_records) for asset_id in ids]
+        if projector is None:
+            return rows
+        output=[projector(row,aid) for row,aid in zip(rows,ids)]
+        _check_dev_label_leak(output,fingerprints)
+        return output
     finally:
         db.close()
 
@@ -693,7 +712,10 @@ def get_training_input(root: Path, asset_id: str):
     This is a data projection, never an execution or external-transmission grant.
     Preference labels and held-out answers are deliberately not accessible here.
     """
-    stored = get_candidate(root, asset_id, include_local_review_payload=True)
+    return _read_candidate_batch(root,[asset_id],projector=_project_legacy_training_input)[0]
+
+
+def _project_legacy_training_input(stored, asset_id):
     row = stored["local_review_only"]
     fields = ("id", "scenario_group", "dataset_split", "training_eligible", "provenance",
               "verification_status", "teacher_model", "category", "difficulty", "instruction", "context", "evidence")
@@ -717,7 +739,7 @@ def get_training_input(root: Path, asset_id: str):
 
 
 
-_REVIEW_LABEL_KEYS = frozenset({"expected_decision","expected_recovery","action_plan","preferred_action","dispreferred_action","correction","verification","completion_criteria","teacher_output","target","answer","messages","assistant","chosen","rejected","ground_truth"})
+_REVIEW_LABEL_KEYS = REVIEW_LABEL_FIELDS
 
 # Explicit label markers and literal copied targets are conservative review
 # holds, not a semantic or independent quality verdict.
@@ -730,19 +752,29 @@ _REVIEW_TEXT_MARKER = re.compile(
     r'\s*["\x27]?\s*[:：=]\s*\S'
 )
 
-def _text_values(value):
-    if isinstance(value,str):
-        yield value
-    elif isinstance(value,dict):
-        for child in value.values():
-            yield from _text_values(child)
-    elif isinstance(value,list):
-        for child in value:
-            yield from _text_values(child)
+_text_values = iter_review_text
+_normalize_review_text = normalize_review_text
 
-def _normalize_review_text(value):
-    import unicodedata
-    return " ".join(unicodedata.normalize("NFKC",value).casefold().split())
+
+def _check_dev_label_leak(projected, fingerprints):
+    if not fingerprints:
+        return
+    short={full for length,prefix,full in fingerprints if length<24}
+    prefixes={}
+    for length,prefix,full in fingerprints:
+        if length>=24:
+            prefixes.setdefault(prefix,set()).add((length,full))
+    for value in _text_values(projected):
+        text=_normalize_review_text(value)
+        if len(text)<24 and sha(text.encode()) in short:
+            fail("LEARNING_REVIEW_DEV_LABEL_COPY")
+        if not prefixes:
+            continue
+        for offset in range(max(0,len(text)-23)):
+            matches=prefixes.get(sha(text[offset:offset+24].encode()))
+            if matches and any(offset+length<=len(text) and sha(text[offset:offset+length].encode())==full for length,full in matches):
+                fail("LEARNING_REVIEW_DEV_LABEL_COPY")
+
 
 def _check_review_text(projected, original):
     """Hold explicit answer markers and copied target spans in free text.
@@ -816,8 +848,7 @@ def _project_original_review(stored, asset_id):
 
 def get_original_review_batch(root: Path, asset_ids):
     """One audited local snapshot; no trainer or teacher authorization."""
-    stored=get_candidate_batch(root,asset_ids,include_local_review_payload=True)
-    return [_project_original_review(row,asset_id) for row,asset_id in zip(stored,asset_ids)]
+    return _read_candidate_batch(root,asset_ids,projector=_project_original_review)
 
 
 def read_reusable_learning_candidates(root: Path, *, knowledge_ids=None, expected_snapshot_sha256=None):

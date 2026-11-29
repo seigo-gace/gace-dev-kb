@@ -49,6 +49,59 @@ SENSITIVE_FIELD_NAMES = frozenset(
     },
 )
 
+# Target/rubric fields in the existing original and audited-bundle formats.
+# These are projection holds, not an authority to inspect FINAL holdout.
+REVIEW_LABEL_FIELDS = SENSITIVE_FIELD_NAMES | {
+    "expected_decision","expected_recovery","expected_output","action_plan",
+    "preferred_action","dispreferred_action","correction","verification",
+    "completion_criteria","teacher_output","target","answer","messages",
+    "assistant","chosen","rejected","ground_truth","evaluation_points",
+    "evaluation_focus","incorrect_action","model_selection","tool_selection",
+    "reference_answer","teacher_output"
+}
+
+def iter_review_text(value):
+    if isinstance(value,str):
+        yield value
+    elif isinstance(value,dict):
+        for child in value.values():
+            yield from iter_review_text(child)
+    elif isinstance(value,list):
+        for child in value:
+            yield from iter_review_text(child)
+
+def normalize_review_text(value):
+    import unicodedata
+    return " ".join(unicodedata.normalize("NFKC",value).casefold().split())
+
+def dev_label_fingerprints(row):
+    """Local DEV only: no answer text or evaluation identity in the result.
+
+    Match complete normalized target strings of >=24 characters in free
+    text; short strings of >=8 characters only as a whole projected value.
+    Very short labels, partial copies and semantic paraphrases require
+    independent review. Fingerprints stay in one local audit transaction.
+    """
+    def targets(value):
+        if isinstance(value,dict):
+            for key,child in value.items():
+                if key.casefold() in REVIEW_LABEL_FIELDS:
+                    yield from iter_review_text(child)
+                else:
+                    yield from targets(child)
+        elif isinstance(value,list):
+            for child in value:
+                yield from targets(child)
+    def digest(s):
+        return hashlib.sha256(s.encode()).hexdigest()
+    out=set()
+    for label in targets(row):
+        text=normalize_review_text(label)
+        if len(text)>=8:
+            out.add((len(text),digest(text[:24]),digest(text)))
+    return out
+
+
 SEARCH_METADATA_FORBIDDEN = SENSITIVE_FIELD_NAMES | {
     "verification_attestation",
     "internal_path",

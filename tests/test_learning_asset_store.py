@@ -149,6 +149,20 @@ class LearningStoreTests(unittest.TestCase):
             store.get_training_input(self.root,'debugai-v0.3:pref-1')
         with self.assertRaisesRegex(LearningAssetContractError,'EVALUATION_ISOLATED'):
             store.get_training_input(self.root,'debugai-v0.3:eval-1')
+
+    def test_legacy_projection_rejects_copied_dev_rubric(self):
+        secret="Only the evaluator knows this synthetic reference solution phrase."
+        def edit(rows):
+            train=rows["candidates/training_sft.jsonl"][0]
+            train.update(scenario_group=train["id"],verification_status="authored_and_static_review_not_executed_or_teacher_verified",
+                         teacher_model=None,category="orchestration",difficulty=1,context="Fixture "+secret,
+                         evidence=[{"kind":"synthetic_fixture","observation":"observed"}])
+            rows["candidates/training_preference.jsonl"][0]["scenario_group"]=train["id"]
+            rows["evaluation/evaluation.jsonl"][0]["scoring_rubric"]=secret
+        self.put(bundle(edit=edit))
+        with self.assertRaisesRegex(LearningAssetContractError,"DEV_LABEL_COPY"):
+            store.get_training_input(self.root,"debugai-v0.3:case-1")
+
     def test_interrupted_writer_recovery_via_idempotent_registration(self):
         raw=bundle(); self.put(raw)
         dbpath=self.root/'data/learning/learning-assets.sqlite3'
