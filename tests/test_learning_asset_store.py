@@ -163,6 +163,54 @@ os._exit(91)
         self.assertEqual(result.returncode,91)
         self.assertEqual(self.put(raw)['status'],'ALREADY_REGISTERED')
         self.assertEqual(store.verify(self.root)['datasets'][0]['archive_sha256'],store.sha(raw))
+    def test_concurrent_first_registration_and_replay(self):
+        import time
+        raw=bundle()
+        archive=self.root/"same.zip"
+        archive.write_bytes(raw)
+        gate=self.root/"start"
+        worker="""import pathlib,sys,time
+sys.path.insert(0,sys.argv[1])
+import learning_asset_store as store
+gate,ready=map(pathlib.Path,sys.argv[2:4])
+ready.touch()
+deadline=time.monotonic()+15
+while not gate.exists():
+    if time.monotonic()>deadline: raise RuntimeError("test start timeout")
+    time.sleep(.01)
+sys.argv=["learning_asset_store","--kb-root",sys.argv[4],"register","--archive",sys.argv[5],"--sha256",sys.argv[6]]
+raise SystemExit(store.main())
+"""
+        scripts=str(pathlib.Path(store.__file__).resolve().parent)
+        processes=[]
+        try:
+            for i in range(2):
+                ready=self.root/f"ready-{i}"
+                cmd=[sys.executable,"-B","-c",worker,scripts,str(gate),str(ready),
+                     str(self.root),str(archive),store.sha(raw)]
+                processes.append((subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True),ready))
+            deadline=time.monotonic()+15
+            while not all(ready.exists() for _,ready in processes):
+                if any(p.poll() is not None for p,_ in processes) or time.monotonic()>deadline:
+                    self.fail("concurrent workers did not reach the start gate")
+                time.sleep(.01)
+            gate.touch()
+            statuses=[]
+            for p,_ in processes:
+                stdout,stderr=p.communicate(timeout=30)
+                self.assertEqual(p.returncode,0,stderr)
+                statuses.append(json.loads(stdout)["status"])
+            self.assertCountEqual(statuses,["REGISTERED","ALREADY_REGISTERED"])
+            result=store.verify(self.root)
+            self.assertEqual(len(result["datasets"]),1)
+            self.assertEqual(result["datasets"][0]["records"],4)
+            self.assertEqual(result["datasets"][0]["archive_sha256"],store.sha(raw))
+        finally:
+            for p,_ in processes:
+                if p.poll() is None:
+                    p.kill()
+                p.communicate(timeout=10)
+
     def test_index_tampering_rejected(self):
         self.put(bundle())
         with closing(sqlite3.connect(self.root/'data/learning/learning-assets.sqlite3')) as db:

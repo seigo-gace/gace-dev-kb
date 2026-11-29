@@ -56,3 +56,41 @@ class EfficiencyTests(unittest.TestCase):
         self.original(nested=True)
         with self.assertRaisesRegex(LearningAssetContractError,"NESTED_LABEL"):
             store.get_original_review_batch(self.root,["original-v2026.11.29.1:orig-1"])
+
+    def test_register_audits_once_and_replay_does_not_reinspect_identical_archive(self):
+        first=bundle()
+        second=bundle("0.4")
+        with patch.object(store,"_audit_all",wraps=store._audit_all) as audit, patch.object(store,"inspect_bundle",wraps=store.inspect_bundle) as inspect:
+            self.assertEqual(self.put(first)["status"],"REGISTERED")
+            self.assertEqual((audit.call_count,inspect.call_count),(1,1))
+        with patch.object(store,"_audit_all",wraps=store._audit_all) as audit, patch.object(store,"inspect_bundle",wraps=store.inspect_bundle) as inspect:
+            self.assertEqual(self.put(second)["status"],"REGISTERED")
+            self.assertEqual((audit.call_count,inspect.call_count),(1,2))
+        with patch.object(store,"_audit_all",wraps=store._audit_all) as audit, patch.object(store,"inspect_bundle",wraps=store.inspect_bundle) as inspect:
+            self.assertEqual(self.put(second)["status"],"ALREADY_REGISTERED")
+            self.assertEqual((audit.call_count,inspect.call_count),(1,2))
+        self.assertEqual(len(store.verify(self.root)["datasets"]),2)
+
+    def test_bounded_regular_read_uses_file_size_not_global_limit(self):
+        import os
+        path=self.root/"small.bin"
+        path.write_bytes(b"abc")
+        actual_fdopen=os.fdopen
+        reads=[]
+        class ObserveRead:
+            def __init__(self,fd,mode):
+                self.handle=actual_fdopen(fd,mode)
+            def __enter__(self):
+                return self
+            def __exit__(self,*exc):
+                self.handle.close()
+            def fileno(self):
+                return self.handle.fileno()
+            def read(self,n):
+                reads.append(n)
+                return self.handle.read(n)
+        with patch.object(store.os,"fdopen",side_effect=ObserveRead):
+            self.assertEqual(store._read_regular_bytes(path,32*1024*1024),b"abc")
+        self.assertEqual(reads,[4])
+        with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_UNSAFE"):
+            store._read_regular_bytes(path,2)

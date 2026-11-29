@@ -221,18 +221,23 @@ def _db_path(root: Path, create: bool) -> Path:
     if directory.parent != data:
         fail("LEARNING_STORE_ROOT_MISMATCH")
     path = directory / "learning-assets.sqlite3"
+    if create and os.name == "posix" and not os.path.lexists(path):
+        # Concurrent first registration may win O_EXCL. Revalidate the actual
+        # file below rather than failing a legitimate second SQLite writer.
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
     if os.path.lexists(path):
         st = path.lstat()
         if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
             fail("LEARNING_STORE_FILE_UNSAFE")
         if os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
             fail("LEARNING_STORE_FILE_PERMISSIONS_UNSAFE")
-    elif not create:
+    elif not create or os.name == "posix":
         fail("LEARNING_STORE_NOT_INITIALIZED")
-    elif os.name == "posix":
-        # Do not rely on the process umask for the private learning store.
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
     return path
 
 
@@ -280,8 +285,12 @@ def _validate_ledger(db, version, archive_sha, raw, manifest, records):
         fail("LEARNING_STORE_INDEX_MISMATCH")
 
 
-def _audit_all(db, on_verified=None, *, active_only=False):
-    """Full historical audit by default; active reads may skip owner-excluded archives."""
+def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None):
+    """Audit all selected archives; reuse only exact bytes validated in this call.
+
+    prevalidated is the private register operation's incoming inspected bundle,
+    not a persisted PASS, mtime cache or caller-provided authorization.
+    """
     if db.execute("PRAGMA user_version").fetchone()[0] != STORE_SCHEMA:
         fail("LEARNING_STORE_SCHEMA_UNSUPPORTED")
     if db.execute("PRAGMA integrity_check").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
@@ -293,7 +302,10 @@ def _audit_all(db, on_verified=None, *, active_only=False):
         params=tuple(sorted(excluded_digests()))
         sql+=" WHERE archive_sha NOT IN ("+",".join("?" for _ in params)+")"
     for version, digest, raw in db.execute(sql+" ORDER BY version",params):
-        manifest, records = inspect_bundle(raw, digest)
+        if prevalidated is not None and (version, digest, raw) == prevalidated[:3]:
+            manifest, records = prevalidated[3:]
+        else:
+            manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
             fail("LEARNING_STORE_VERSION_MISMATCH")
         _validate_ledger(db, version, digest, raw, manifest, records)
@@ -446,12 +458,45 @@ def _summary(manifest, records, digest, status):
             "registration_receipt": _candidate_registration_receipt(manifest, records, digest)}
 
 
+def _read_regular_bytes(path: Path, limit: int) -> bytes:
+    """Bound allocation by the actual file size, preserving the hard limit.
+
+    Recheck the opened descriptor and path, and reject growth, truncation,
+    replacement or concurrent mutation. Never preallocate the global archive
+    limit for each small file (especially on Windows).
+    """
+    def validate(st):
+        if (not stat.S_ISREG(st.st_mode) or
+                getattr(st, "st_file_attributes", 0) & 0x400 or
+                not 0 <= st.st_size <= limit):
+            fail("LEARNING_DATASET_SOURCE_UNSAFE")
+
+    def identity(st):
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    before = path.lstat()
+    validate(before)
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+             getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        validate(opened)
+        if identity(opened) != identity(before):
+            fail("LEARNING_DATASET_SOURCE_CHANGED")
+        raw = handle.read(opened.st_size + 1)
+        after = os.fstat(handle.fileno())
+        current = path.lstat()
+        validate(after)
+        validate(current)
+        if (len(raw) != opened.st_size or identity(after) != identity(opened)
+                or identity(current) != identity(opened)):
+            fail("LEARNING_DATASET_SOURCE_CHANGED")
+    return raw
+
+
 def register(root: Path, source: Path, expected_sha: str):
-    st = source.lstat()
-    if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400 or st.st_size > MAX_ORIGIN_BYTES:
-        fail("LEARNING_DATASET_SOURCE_UNSAFE")
-    with source.open("rb") as handle:
-        raw = handle.read(MAX_ORIGIN_BYTES + 1)
+    raw = _read_regular_bytes(source, MAX_ORIGIN_BYTES)
     return _register_raw(root,raw,expected_sha)
 
 
@@ -470,7 +515,10 @@ def _register_raw(root,raw,expected_sha):
             for statement in DDL:
                 db.execute(statement)
             db.execute(f"PRAGMA user_version={STORE_SCHEMA}")
-        _audit_all(db)
+        # One full historical integrity audit before using existing metadata
+        # for cross-version conflict/exclusion checks. For exact replay, reuse
+        # the freshly inspected incoming archive only after byte equality.
+        _audit_all(db, prevalidated=(version,digest,raw,manifest,records))
         previous = db.execute("SELECT archive_sha FROM datasets WHERE version=?", (version,)).fetchone()
         if previous:
             if previous[0] != digest:
@@ -501,7 +549,10 @@ def _register_raw(root,raw,expected_sha):
     check = _connect(root)
     try:
         check.execute("BEGIN")
-        _audit_all(check)
+        if check.execute("PRAGMA user_version").fetchone()[0] != STORE_SCHEMA:
+            fail("LEARNING_STORE_SCHEMA_UNSUPPORTED")
+        # Independent exact target readback. Do not decompress and re-audit
+        # every unrelated historical archive a second time after this write.
         _validate_ledger(check, version, digest, raw, manifest, records)
     finally:
         check.close()
@@ -513,14 +564,7 @@ def register_original_manifest(root: Path, manifest_path: Path, expected_sha: st
     """Register new original JSONL data via an exact manifest; no source edit."""
     from learning_asset_original_intake import GENERIC_SCHEMA, safe_jsonl_name, build_generic
     parent=_real_dir(manifest_path.parent)
-    def read_regular(path,limit):
-        st=path.lstat()
-        if not stat.S_ISREG(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400 or st.st_size>limit:
-            fail("LEARNING_DATASET_SOURCE_UNSAFE")
-        with path.open("rb") as f:raw=f.read(limit+1)
-        if len(raw)>limit:fail("LEARNING_DATASET_SOURCE_UNSAFE")
-        return raw
-    raw=read_regular(parent/manifest_path.name,1024*1024)
+    raw=_read_regular_bytes(parent/manifest_path.name,1024*1024)
     if sha(raw)!=expected_sha:fail("ORIGINAL_MANIFEST_HASH")
     spec=_json(raw)
     if not isinstance(spec,dict) or set(spec)!={"schema","version","files"} or spec["schema"]!=GENERIC_SCHEMA or not isinstance(spec["files"],dict) or not 1<=len(spec["files"])<=31:
@@ -533,7 +577,7 @@ def register_original_manifest(root: Path, manifest_path: Path, expected_sha: st
             next_dir=_real_dir(directory/part)
             if next_dir.parent!=directory:fail("LEARNING_DATASET_SOURCE_UNSAFE")
             directory=next_dir
-        data=read_regular(directory/parts[-1],32*1024*1024)
+        data=_read_regular_bytes(directory/parts[-1],32*1024*1024)
         total+=len(data)
         if total>128*1024*1024:fail("ORIGINAL_ARCHIVE_LIMIT")
         members[name]=data
