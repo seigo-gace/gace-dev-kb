@@ -673,6 +673,12 @@ def get_original_review_batch(root: Path, asset_ids):
     return [_project_original_review(row,asset_id) for row,asset_id in zip(stored,asset_ids)]
 
 
+def read_reusable_case_evidence(root: Path, *, case_ids=None, include_local_review_payload=False, expected_snapshot_sha256=None):
+    """Existing ACTIVE KB case references; no training or teacher grant."""
+    from learning_asset_reusable_evidence import read_active_case_evidence
+    return read_active_case_evidence(root,case_ids=case_ids,include_local_review_payload=include_local_review_payload,expected_snapshot_sha256=expected_snapshot_sha256)
+
+
 def verify(root: Path):
     db = _connect(root)
     try:
@@ -698,6 +704,7 @@ def main():
     get.add_argument("--id", required=True)
     get.add_argument("--view", choices=("metadata", "training-input"), default="metadata")
     sub.add_parser("verify")
+    sub.add_parser("list-reusable-case-evidence")
     gate = sub.add_parser("audit-dataset-gate")
     gate.add_argument("--target-model", required=True)
     args = parser.parse_args()
@@ -709,6 +716,8 @@ def main():
         elif args.action == "get":
             result = (get_training_input(args.kb_root,args.id) if args.view == "training-input"
                       else get_candidate(args.kb_root,args.id))
+        elif args.action == "list-reusable-case-evidence":
+            result=read_reusable_case_evidence(args.kb_root)
         elif args.action == "audit-dataset-gate":
             result = audit_dataset_gate(args.kb_root,args.target_model)
         else:
