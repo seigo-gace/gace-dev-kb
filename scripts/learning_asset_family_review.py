@@ -4,10 +4,9 @@ Local only. No evaluation text or answer is returned. Character-shingle
 similarity is a triage signal, NOT independent semantic verification.
 Uses the existing SQLite snapshot and rights-binding contract.
 """
-from collections import Counter, defaultdict
-from contextlib import ExitStack
-import hashlib, io, json, re, unicodedata, zipfile
-from learning_asset_store import _connect, _audit_all, _json, _dump, _prompt, sha, fail
+from collections import defaultdict
+import json, unicodedata
+from learning_asset_store import _connect, _audit_all, _dump, sha, fail
 from learning_asset_contract import rights_readback_binding
 from learning_asset_original_intake import excluded_digests, EXCLUDED_ARCHIVE_SHA
 
@@ -53,44 +52,49 @@ def _screen(features, *, jaccard=.45, containment=.80, shared_min=12):
     for i,fs in enumerate(features):
         for f in fs:postings[f].append(i)
     cap=max(8,len(features)//5)
-    candidates=set();skipped=0
-    for members in postings.values():
-        if len(members)>cap:
-            skipped+=1;continue
-        for n,i in enumerate(members):
-            for j in members[n+1:]:candidates.add((i,j))
-    hits=[]
-    for i,j in sorted(candidates):
-        a,b=features[i],features[j]
-        common=len(a&b)
-        if common<shared_min:continue
-        jac=common/len(a|b);contain=common/min(len(a),len(b))
-        if jac>=jaccard or contain>=containment:
-            hits.append((i,j,round(jac,6),round(contain,6)))
-    return hits,len(candidates),skipped
+    skipped=sum(len(members)>cap for members in postings.values())
+    hits=[];candidate_count=0
+    # Enumerate each unordered candidate once without holding the complete
+    # cross-corpus candidate-pair set. Preserve all old screening semantics,
+    # including the contribution of common shingles to final similarity.
+    for i,a in enumerate(features):
+        candidates=set()
+        for f in a:
+            members=postings[f]
+            if len(members)<=cap:
+                candidates.update(j for j in members if j>i)
+        candidate_count+=len(candidates)
+        for j in sorted(candidates):
+            b=features[j]
+            common=len(a&b)
+            if common<shared_min:continue
+            jac=common/len(a|b);contain=common/min(len(a),len(b))
+            if jac>=jaccard or contain>=containment:
+                hits.append((i,j,round(jac,6),round(contain,6)))
+    return hits,candidate_count,skipped
 
-def _family_features(db,records):
-    """Read the same hash-bound prompt features for every candidate review."""
+def _capture_family_prompt(features,record,prompt):
+    # Only the in-process hash-bound normalized prompt becomes a feature set.
+    # No evaluation answer, holdout prompt or raw member is passed here.
+    if sha(prompt.encode())!=record["provenance"]["prompt_sha256"]:
+        fail("LEARNING_FAMILY_PROMPT_MISMATCH")
+    aid=record["learning_asset_id"]
+    if aid in features:
+        fail("LEARNING_FAMILY_DUPLICATE_FEATURE")
+    features[aid]=_shingles(prompt)
+
+
+def _family_features(records, captured):
+    """Reuse features derived during the same validated archive read."""
     eligible=sorted((r for r in records if (r["split"]=="train" and r["provenance"]["kind"] in ("sft","recovery")) or (r["split"]=="eval" and r["provenance"]["kind"]=="evaluation")),key=lambda r:r["learning_asset_id"])
+    if set(captured)!={r["learning_asset_id"] for r in eligible}:
+        fail("LEARNING_FAMILY_FEATURE_BINDING_MISMATCH")
     features=[];exact=defaultdict(list)
-    with ExitStack() as stack:
-        archives={};members={}
-        for i,r in enumerate(eligible):
-            p=r["provenance"];version=r["dataset_version"];key=(version,p["member"])
-            if version not in archives:
-                raw,d=db.execute("SELECT archive,archive_sha FROM datasets WHERE version=?",(version,)).fetchone()
-                if d!=p["archive_sha256"] or d in excluded_digests():fail("LEARNING_FAMILY_ARCHIVE_MISMATCH")
-                archives[version]=stack.enter_context(zipfile.ZipFile(io.BytesIO(raw)))
-            if key not in members:members[key]=archives[version].read(p["member"]).splitlines(keepends=True)
-            if type(p["line"]) is not int or not 1<=p["line"]<=len(members[key]):fail("LEARNING_FAMILY_LINE_MISMATCH")
-            line=members[key][p["line"]-1]
-            if sha(line)!=r["source_sha256"]:fail("LEARNING_FAMILY_LINE_MISMATCH")
-            row=_json(line)
-            prompt=_prompt(row.get("instruction"))
-            if sha(prompt.encode())!=p["prompt_sha256"]:fail("LEARNING_FAMILY_PROMPT_MISMATCH")
-            features.append(_shingles(prompt))
-            for k in (("case",r["case_id"]),("group",r["example_group_id"]),("origin",r["source_sha256"]),("prompt",p["prompt_sha256"])):
-                exact[k].append(i)
+    for i,r in enumerate(eligible):
+        p=r["provenance"]
+        features.append(captured[r["learning_asset_id"]])
+        for k in (("case",r["case_id"]),("group",r["example_group_id"]),("origin",r["source_sha256"]),("prompt",p["prompt_sha256"])):
+            exact[k].append(i)
     return eligible,features,exact
 
 
@@ -107,8 +111,9 @@ def review_initial_selection(root,receipt):
     db=_connect(root)
     try:
         db.execute("BEGIN")
-        records=[]
-        _audit_all(db,lambda m,rs,d:records.extend(rs),active_only=True)
+        records=[];captured={}
+        _audit_all(db,lambda m,rs,d:records.extend(rs),active_only=True,
+                   on_family_prompt=lambda r,p:_capture_family_prompt(captured,r,p))
         by_id={r["learning_asset_id"]:r for r in records}
         for aid,item in selected.items():
             r=by_id.get(aid)
@@ -118,7 +123,7 @@ def review_initial_selection(root,receipt):
             actual={"case_id":r["case_id"],"asset_id":aid,"split":r["split"],"purpose":item["purpose"],"source_sha256":r["source_sha256"],"example_group_id":r["example_group_id"],"archive_sha256":p["archive_sha256"],"kind":p["kind"]}
             if actual!=item or r["verification_state"]!="candidate":
                 fail("LEARNING_SELECTION_STALE")
-        eligible,features,exact=_family_features(db,records)
+        eligible,features,exact=_family_features(records,captured)
         hits,pairs,skipped=_screen(features)
         # Exact matches remain detectable even if all shingles are ubiquitous.
         exact_pairs=set()
@@ -210,8 +215,9 @@ def review_candidate_families(root,asset_ids):
     db=_connect(root)
     try:
         db.execute("BEGIN")
-        records=[]
-        _audit_all(db,lambda m,rs,d:records.extend(rs),active_only=True)
+        records=[];captured={}
+        _audit_all(db,lambda m,rs,d:records.extend(rs),active_only=True,
+                   on_family_prompt=lambda r,p:_capture_family_prompt(captured,r,p))
         records.sort(key=lambda r:r["learning_asset_id"])
         train_ids={r["learning_asset_id"] for r in records
                    if r["split"]=="train"
@@ -220,7 +226,7 @@ def review_candidate_families(root,asset_ids):
         requested=set(ids)
         if not requested<=train_ids:
             fail("LEARNING_FAMILY_ASSET_NOT_ACTIVE_TRAIN_CANDIDATE")
-        eligible,features,_=_family_features(db,records)
+        eligible,features,_=_family_features(records,captured)
         exact_within,exact_cross=_exact_review(records,train_ids)
         lineage_within,lineage_cross=_lineage_review(records,train_ids)
         hits,pairs,skipped=_screen(features)

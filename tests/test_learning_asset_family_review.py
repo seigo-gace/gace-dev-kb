@@ -112,3 +112,45 @@ class InitialSelectionReviewTests(unittest.TestCase):
             store.review_candidate_families(self.root,[old_id,old_id])
         with self.assertRaisesRegex(LearningAssetContractError,"NOT_ACTIVE_TRAIN_CANDIDATE"):
             store.review_candidate_families(self.root,[self.rows["dev-a"]["learning_asset_id"]])
+
+    def test_sparse_screen_matches_previous_pair_enumeration(self):
+        import random
+        from collections import defaultdict
+        rng=random.Random(20261130)
+        features=[frozenset(rng.sample(range(60),18)) for _ in range(64)]
+        features.extend([features[0],features[1],features[0]|frozenset(range(60,65))])
+        postings=defaultdict(list)
+        for i,fs in enumerate(features):
+            for f in fs:postings[f].append(i)
+        cap=max(8,len(features)//5)
+        pairs=set();skipped=0
+        for members in postings.values():
+            if len(members)>cap:
+                skipped+=1;continue
+            for n,i in enumerate(members):
+                for j in members[n+1:]:pairs.add((i,j))
+        hits=[]
+        for i,j in sorted(pairs):
+            a,b=features[i],features[j];common=len(a&b)
+            if common<12:continue
+            jac=common/len(a|b);contain=common/min(len(a),len(b))
+            if jac>=.45 or contain>=.80:hits.append((i,j,round(jac,6),round(contain,6)))
+        self.assertEqual(family._screen(features),(hits,len(pairs),skipped))
+
+    def test_family_review_reuses_single_member_read_and_omits_holdout_features(self):
+        import zipfile
+        from unittest.mock import patch
+        original=zipfile.ZipFile.read
+        reads=[]
+        def observe(z,name,*args,**kwargs):
+            reads.append(name.filename if isinstance(name,zipfile.ZipInfo) else name)
+            return original(z,name,*args,**kwargs)
+        ids=[self.rows["sft-a"]["learning_asset_id"],self.rows["sft-b"]["learning_asset_id"]]
+        with patch.object(zipfile.ZipFile,"read",observe),patch.object(family,"_shingles",wraps=family._shingles) as features:
+            result=store.review_candidate_families(self.root,ids)
+        for name in ("train.jsonl","dev.jsonl","hold.jsonl"):
+            self.assertEqual(reads.count(name),1,name)
+        self.assertEqual(features.call_count,3)
+        self.assertEqual(result["holdout_unassessed_count"],1)
+        self.assertFalse(result["execution_authorized"])
+        self.assertNotIn("HIDDEN LABEL",json.dumps(result))

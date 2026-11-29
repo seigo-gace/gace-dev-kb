@@ -94,7 +94,7 @@ def _prompt(value: Any) -> str:
     return " ".join(value.casefold().split())
 
 
-def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None) -> tuple[dict, list[dict]]:
+def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None, on_family_prompt=None) -> tuple[dict, list[dict]]:
     """Verify exact archive and manifest; derive metadata, never expose labels."""
     if not raw or len(raw) > MAX_ORIGIN_BYTES or sha(raw) != expected_sha.lower():
         fail("LEARNING_DATASET_ARCHIVE_SHA_OR_SIZE_INVALID")
@@ -158,7 +158,8 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None)
                 if row.get("training_eligible") is not False or row.get("dataset_split") != "evaluation":
                     fail("LEARNING_DATASET_EVAL_ISOLATION_INVALID")
                 eval_prompts.append({"id": case, "instruction": row.get("instruction")})
-            prompt_hash = sha(_prompt(row.get("prompt") if kind == "preference_pairs" else row.get("instruction")).encode())
+            normalized_prompt = _prompt(row.get("prompt") if kind == "preference_pairs" else row.get("instruction"))
+            prompt_hash = sha(normalized_prompt.encode())
             if prompt_hash in prompt_splits and prompt_splits[prompt_hash] != split:
                 fail("LEARNING_DATASET_PROMPT_SPLIT_LEAK")
             prompt_splits[prompt_hash] = split
@@ -176,6 +177,8 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None)
             records.append(record)
             if on_train_row is not None and split == "train":
                 on_train_row(record, line)
+            if on_family_prompt is not None and kind in ("sft","recovery","evaluation"):
+                on_family_prompt(record, normalized_prompt)
     if (len(train_groups) != counts.get("unique_training_scenarios") or not pref_groups <= train_groups
         or [row for _, row in _jsonl(content[PROMPTS])] != eval_prompts):
         fail("LEARNING_DATASET_SPLIT_OR_PROMPT_MANIFEST_MISMATCH")
@@ -186,7 +189,7 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None)
     return manifest, records
 
 
-def inspect_bundle(raw, expected_sha, *, on_train_row=None):
+def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=None):
     from learning_asset_original_intake import SCHEMA, GENERIC_SCHEMA, inspect
     if len(raw) <= MAX_ORIGIN_BYTES and sha(raw) == expected_sha.lower():
         try:
@@ -195,10 +198,10 @@ def inspect_bundle(raw, expected_sha, *, on_train_row=None):
                 if i.file_size <= 1024*1024:
                     manifest=_json(z.read(i))
                     if isinstance(manifest,dict) and manifest.get("schema") in (SCHEMA,GENERIC_SCHEMA):
-                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row)
+                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row,on_family_prompt=on_family_prompt)
         except (zipfile.BadZipFile,KeyError):
             pass
-    return _inspect_audited_bundle(raw,expected_sha,on_train_row=on_train_row)
+    return _inspect_audited_bundle(raw,expected_sha,on_train_row=on_train_row,on_family_prompt=on_family_prompt)
 
 
 def _real_dir(path: Path) -> Path:
@@ -294,7 +297,7 @@ def _check_store_structure(db):
         fail("LEARNING_STORE_INTEGRITY_FAILED")
 
 
-def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None):
+def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None, on_family_prompt=None):
     """Audit all selected archives; reuse only exact bytes validated in this call.
 
     prevalidated is the private register operation's incoming inspected bundle,
@@ -308,12 +311,13 @@ def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on
         params=tuple(sorted(excluded_digests()))
         sql+=" WHERE archive_sha NOT IN ("+",".join("?" for _ in params)+")"
     for version, digest, raw in db.execute(sql+" ORDER BY version",params):
-        if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None:
+        if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None and on_family_prompt is None:
             manifest, records = prevalidated[3:]
-        elif on_train_row is not None:
-            # Only training rows are available to this in-process callback.
+        elif on_train_row is not None or on_family_prompt is not None:
+            # Training rows or local family prompt features only. Holdout
+            # payloads and evaluation answers are not passed to callbacks.
             # No result leaves the snapshot until archive and ledger checks pass.
-            manifest, records = inspect_bundle(raw, digest, on_train_row=on_train_row)
+            manifest, records = inspect_bundle(raw, digest, on_train_row=on_train_row, on_family_prompt=on_family_prompt)
         else:
             manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
