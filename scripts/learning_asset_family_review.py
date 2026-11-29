@@ -1,0 +1,137 @@
+"""Review existing selected KB candidates without granting training rights.
+
+Local only. No evaluation text or answer is returned. Character-shingle
+similarity is a triage signal, NOT independent semantic verification.
+Uses the existing SQLite snapshot and rights-binding contract.
+"""
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+import hashlib, io, json, re, unicodedata, zipfile
+from learning_asset_store import _connect, _audit_all, _json, _dump, _prompt, sha, fail
+from learning_asset_contract import rights_readback_binding
+from learning_asset_original_intake import excluded_digests, EXCLUDED_ARCHIVE_SHA
+
+def _selection_digest(value):
+    return sha(json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False).encode())
+
+def _selection(receipt):
+    fields={"schema","dataset_version","model","purpose","selection_decision_ref","design_revision","excluded_source_sha256","train_count","dev_count","train_selection_sha256","dev_selection_sha256","train_candidates","dev_candidates","status","execution_authorized","rights_verified","independent_verification_complete","final_holdout","training_dataset_sha256","selection_receipt_sha256"}
+    if not isinstance(receipt,dict) or set(receipt)!=fields or receipt["schema"]!="gace.kb.initial-selection-receipt.v1":
+        fail("LEARNING_SELECTION_INVALID")
+    body={k:v for k,v in receipt.items() if k!="selection_receipt_sha256"}
+    if _selection_digest(body)!=receipt["selection_receipt_sha256"]:
+        fail("LEARNING_SELECTION_DIGEST_MISMATCH")
+    if (receipt["status"]!="USER_ADOPTED_REVIEW_SELECTION" or receipt["purpose"]!="INITIAL_LOCAL_SFT_REVIEW"
+        or receipt["excluded_source_sha256"]!=EXCLUDED_ARCHIVE_SHA or receipt["training_dataset_sha256"] is not None
+        or any(receipt[k] is not False for k in ("execution_authorized","rights_verified","independent_verification_complete","final_holdout"))
+        or not all(isinstance(receipt[k],str) and receipt[k] for k in ("dataset_version","model","design_revision","selection_decision_ref"))):
+        fail("LEARNING_SELECTION_NOT_REVIEW_ONLY")
+    fields={"case_id","asset_id","split","purpose","source_sha256","example_group_id","archive_sha256","kind"}
+    seen=set();groups=set()
+    for key,split,purpose,kind in (("train","train","INITIAL_SFT","sft"),("dev","eval","DEV","evaluation")):
+        rows=receipt[key+"_candidates"]
+        if not isinstance(rows,list) or not rows or type(receipt[key+"_count"]) is not int or len(rows)!=receipt[key+"_count"] or _selection_digest(rows)!=receipt[key+"_selection_sha256"]:
+            fail("LEARNING_SELECTION_LIST_MISMATCH")
+        for item in rows:
+            if (not isinstance(item,dict) or set(item)!=fields or not all(isinstance(v,str) and v for v in item.values())
+                or (item["split"],item["purpose"],item["kind"])!=(split,purpose,kind)
+                or item["archive_sha256"] in excluded_digests() or item["asset_id"] in seen or item["example_group_id"] in groups):
+                fail("LEARNING_SELECTION_SCOPE_INVALID")
+            seen.add(item["asset_id"]);groups.add(item["example_group_id"])
+    return receipt["train_candidates"],receipt["dev_candidates"]
+
+def _shingles(prompt):
+    # Unicode normalization supports Japanese and English; preserve letters/numbers.
+    compact="".join(c for c in unicodedata.normalize("NFKC",prompt).casefold() if c.isalnum())
+    return frozenset(compact[i:i+3] for i in range(max(0,len(compact)-2)))
+
+def _screen(features, *, jaccard=.45, containment=.80, shared_min=12):
+    """Sparse candidate enumeration; skip ubiquitous features, report limits."""
+    if not (0<jaccard<=1 and 0<containment<=1 and type(shared_min) is int and shared_min>0):
+        fail("LEARNING_FAMILY_THRESHOLD_INVALID")
+    postings=defaultdict(list)
+    for i,fs in enumerate(features):
+        for f in fs:postings[f].append(i)
+    cap=max(8,len(features)//5)
+    candidates=set();skipped=0
+    for members in postings.values():
+        if len(members)>cap:
+            skipped+=1;continue
+        for n,i in enumerate(members):
+            for j in members[n+1:]:candidates.add((i,j))
+    hits=[]
+    for i,j in sorted(candidates):
+        a,b=features[i],features[j]
+        common=len(a&b)
+        if common<shared_min:continue
+        jac=common/len(a|b);contain=common/min(len(a),len(b))
+        if jac>=jaccard or contain>=containment:
+            hits.append((i,j,round(jac,6),round(contain,6)))
+    return hits,len(candidates),skipped
+
+def review_initial_selection(root,receipt):
+    """Rebind an existing reviewed selection to one live read snapshot.
+
+    Compare active train/eval prompt features inside KB. Never read holdout
+    payload here and never disclose evaluation IDs, prompt or answer. No
+    selected row, similarity hit or rights binding constitutes authorization.
+    """
+    train,dev=_selection(receipt)
+    train_ids={r["asset_id"] for r in train};dev_ids={r["asset_id"] for r in dev}
+    selected={r["asset_id"]:r for r in train+dev}
+    db=_connect(root)
+    try:
+        db.execute("BEGIN")
+        records=[]
+        _audit_all(db,lambda m,rs,d:records.extend(rs),active_only=True)
+        by_id={r["learning_asset_id"]:r for r in records}
+        for aid,item in selected.items():
+            r=by_id.get(aid)
+            if r is None or r["dataset_version"]!=receipt["dataset_version"]:
+                fail("LEARNING_SELECTION_STALE")
+            p=r["provenance"]
+            actual={"case_id":r["case_id"],"asset_id":aid,"split":r["split"],"purpose":item["purpose"],"source_sha256":r["source_sha256"],"example_group_id":r["example_group_id"],"archive_sha256":p["archive_sha256"],"kind":p["kind"]}
+            if actual!=item or r["verification_state"]!="candidate":
+                fail("LEARNING_SELECTION_STALE")
+        eligible=sorted((r for r in records if (r["split"]=="train" and r["provenance"]["kind"] in ("sft","recovery")) or (r["split"]=="eval" and r["provenance"]["kind"]=="evaluation")),key=lambda r:r["learning_asset_id"])
+        features=[];exact=defaultdict(list)
+        with ExitStack() as stack:
+            archives={};members={}
+            for i,r in enumerate(eligible):
+                p=r["provenance"];version=r["dataset_version"];key=(version,p["member"])
+                if version not in archives:
+                    raw,d=db.execute("SELECT archive,archive_sha FROM datasets WHERE version=?",(version,)).fetchone()
+                    if d!=p["archive_sha256"] or d in excluded_digests():fail("LEARNING_FAMILY_ARCHIVE_MISMATCH")
+                    archives[version]=stack.enter_context(zipfile.ZipFile(io.BytesIO(raw)))
+                if key not in members:members[key]=archives[version].read(p["member"]).splitlines(keepends=True)
+                if type(p["line"]) is not int or not 1<=p["line"]<=len(members[key]):fail("LEARNING_FAMILY_LINE_MISMATCH")
+                line=members[key][p["line"]-1]
+                if sha(line)!=r["source_sha256"]:fail("LEARNING_FAMILY_LINE_MISMATCH")
+                row=_json(line)
+                prompt=_prompt(row.get("instruction"))
+                if sha(prompt.encode())!=p["prompt_sha256"]:fail("LEARNING_FAMILY_PROMPT_MISMATCH")
+                features.append(_shingles(prompt))
+                for k in (("case",r["case_id"]),("group",r["example_group_id"]),("origin",r["source_sha256"]),("prompt",p["prompt_sha256"])):
+                    exact[k].append(i)
+        hits,pairs,skipped=_screen(features)
+        # Exact matches remain detectable even if all shingles are ubiquitous.
+        exact_pairs=set()
+        for ids in exact.values():
+            if len(ids)>1:
+                for n,i in enumerate(ids):
+                    for j in ids[n+1:]:exact_pairs.add((i,j))
+        risk_pairs=exact_pairs|{(i,j) for i,j,_,_ in hits}
+        train_risks=set();cross_risks=set();selected_pair_count=0
+        for i,j in risk_pairs:
+            a,b=eligible[i],eligible[j];ai=a["learning_asset_id"];bi=b["learning_asset_id"]
+            if ai in train_ids and bi in train_ids:selected_pair_count+=1
+            if a["split"]==b["split"]=="train":
+                train_risks.update({ai,bi}&train_ids)
+            elif a["split"]!=b["split"]:
+                cross_risks.update({ai,bi}&train_ids)
+        # Return only selected training bindings; no evaluation identity/text.
+        bindings=[rights_readback_binding(by_id[r["asset_id"]],purpose="local_learning",target_model=receipt["model"]) for r in train]
+        body={"selection_receipt_sha256":receipt["selection_receipt_sha256"],"target_model":receipt["model"],"dataset_version":receipt["dataset_version"],"train_count":len(train_ids),"dev_count":len(dev_ids),"selected_train_rights_bindings":bindings,"candidate_train_count":sum(r["split"]=="train" for r in eligible),"candidate_eval_count":sum(r["split"]=="eval" for r in eligible),"holdout_unassessed_count":sum(r["split"]=="holdout" for r in records),"lexical_candidate_pair_count":pairs,"lexical_hit_count":len(hits),"exact_pair_count":len(exact_pairs),"skipped_common_shingles":skipped,"selected_train_pair_count":selected_pair_count,"selected_train_review_asset_ids":sorted(train_risks),"selected_cross_split_review_asset_ids":sorted(cross_risks),"method":"LOCAL_SPARSE_CHARACTER_TRIGRAM_REVIEW_ONLY_V1","semantic_verified":False,"rights_verified":False,"independent_verification_complete":False,"execution_authorized":False}
+        return {**body,"review_sha256":sha(_dump(body).encode())}
+    finally:
+        db.close()

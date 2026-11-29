@@ -679,6 +679,12 @@ def read_reusable_case_evidence(root: Path, *, case_ids=None, include_local_revi
     return read_active_case_evidence(root,case_ids=case_ids,include_local_review_payload=include_local_review_payload,expected_snapshot_sha256=expected_snapshot_sha256)
 
 
+def review_initial_selection(root: Path, receipt):
+    """Existing selection readback; candidate family and rights-binding triage only."""
+    from learning_asset_family_review import review_initial_selection as review
+    return review(root,receipt)
+
+
 def verify(root: Path):
     db = _connect(root)
     try:

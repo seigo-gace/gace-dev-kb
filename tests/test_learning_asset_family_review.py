@@ -1,0 +1,69 @@
+"""Initial-selection binding and bounded local family-review regressions."""
+import pathlib,tempfile,unittest,sys,json
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"scripts"))
+import learning_asset_store as store
+import learning_asset_original_intake as intake
+import learning_asset_family_review as family
+from learning_asset_contract import LearningAssetContractError
+
+class InitialSelectionReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=pathlib.Path(self.temp.name)
+        (self.root/"data").mkdir()
+        self.version="2027.1.83"
+        p1="Review the payment transaction and preserve the original ledger before applying correction"
+        p2="Review the payment transaction and preserve the original ledger before applying correction; do not commit"
+        rows={"train.jsonl":("training_sft",[{"id":"sft-a","instruction":p1,"context":"fixture"},{"id":"sft-b","instruction":p2,"context":"fixture"}]),"dev.jsonl":("evaluation",[{"id":"dev-a","instruction":p1+" then verify the receipt","answer":"PRIVATE EVAL LABEL"}]),"hold.jsonl":("holdout",[{"id":"held-a","instruction":"Hidden test prompt","answer":"HIDDEN LABEL"}])}
+        blobs={};descriptors={}
+        for name,(role,items) in rows.items():
+            raw="".join(json.dumps(x)+"\n" for x in items).encode()
+            blobs[name]=raw
+            descriptors[name]={"role":role,"source_id":"fixture","sha256":store.sha(raw),"bytes":len(raw),"count":len(items),"lineage_sha256":[]}
+        raw=intake.build_generic(self.version,descriptors,blobs)
+        p=self.root/"input.zip";p.write_bytes(raw);store.register(self.root,p,store.sha(raw))
+        _,records=intake.inspect(raw,store.sha(raw))
+        self.rows={r["case_id"]:r for r in records}
+    def item(self,case,purpose):
+        r=self.rows[case];p=r["provenance"]
+        return {"case_id":case,"asset_id":r["learning_asset_id"],"split":r["split"],"purpose":purpose,"source_sha256":r["source_sha256"],"example_group_id":r["example_group_id"],"archive_sha256":p["archive_sha256"],"kind":p["kind"]}
+    def receipt(self):
+        train=[self.item("sft-a","INITIAL_SFT"),self.item("sft-b","INITIAL_SFT")]
+        dev=[self.item("dev-a","DEV")]
+        body={"schema":"gace.kb.initial-selection-receipt.v1","dataset_version":self.version,"model":"Qwen/Qwen3.5-4B","purpose":"INITIAL_LOCAL_SFT_REVIEW","selection_decision_ref":"fixture","design_revision":"fixture","excluded_source_sha256":intake.EXCLUDED_ARCHIVE_SHA,"train_count":2,"dev_count":1,"train_selection_sha256":family._selection_digest(train),"dev_selection_sha256":family._selection_digest(dev),"train_candidates":train,"dev_candidates":dev,"status":"USER_ADOPTED_REVIEW_SELECTION","execution_authorized":False,"rights_verified":False,"independent_verification_complete":False,"final_holdout":False,"training_dataset_sha256":None}
+        return {**body,"selection_receipt_sha256":family._selection_digest(body)}
+    def rehash(self,r):
+        r["train_selection_sha256"]=family._selection_digest(r["train_candidates"])
+        r["dev_selection_sha256"]=family._selection_digest(r["dev_candidates"])
+        r["selection_receipt_sha256"]=family._selection_digest({k:v for k,v in r.items() if k!="selection_receipt_sha256"})
+    def test_actual_binding_and_no_evaluation_output(self):
+        r=self.receipt();a=store.review_initial_selection(self.root,r)
+        self.assertEqual(a["train_count"],2)
+        self.assertEqual(a["dev_count"],1)
+        self.assertEqual(a["holdout_unassessed_count"],1)
+        self.assertEqual(len(a["selected_train_rights_bindings"]),2)
+        self.assertEqual(a["selected_train_pair_count"],1)
+        self.assertTrue(a["selected_cross_split_review_asset_ids"])
+        self.assertFalse(a["execution_authorized"])
+        self.assertFalse(a["semantic_verified"])
+        self.assertEqual(a,store.review_initial_selection(self.root,r))
+        out=json.dumps(a)
+        for secret in ("PRIVATE EVAL LABEL","HIDDEN LABEL","Hidden test prompt","dev-a","held-a"):
+            self.assertNotIn(secret,out)
+    def test_tampering_and_fake_grant_rejected(self):
+        r=self.receipt();r["model"]="another-model"
+        with self.assertRaisesRegex(LearningAssetContractError,"DIGEST_MISMATCH"):
+            store.review_initial_selection(self.root,r)
+        r=self.receipt();r["execution_authorized"]=True;self.rehash(r)
+        with self.assertRaisesRegex(LearningAssetContractError,"NOT_REVIEW_ONLY"):
+            store.review_initial_selection(self.root,r)
+        r=self.receipt();r["train_candidates"][0]["source_sha256"]="0"*64;self.rehash(r)
+        with self.assertRaisesRegex(LearningAssetContractError,"SELECTION_STALE"):
+            store.review_initial_selection(self.root,r)
+    def test_lexical_triage_preserves_distinct_examples(self):
+        a="入力値の検証を先に行い正常な登録済みデータを保持して障害原因を調査する"
+        b="入力値の検証を先に行い正常な登録済みデータを保持して障害原因を調査すること"
+        c="画像表示の配色を調整し読みやすさを確認する"
+        hits,_,_=family._screen([family._shingles(x) for x in (a,b,c)])
+        self.assertEqual([(i,j) for i,j,_,_ in hits],[(0,1)])
