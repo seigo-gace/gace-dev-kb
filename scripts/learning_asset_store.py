@@ -22,6 +22,7 @@ from typing import Any
 from learning_asset_contract import (
     ID_RE, MAX_ORIGIN_BYTES, SCHEMA_VERSION, LearningAssetContractError,
     assert_isolated_storage_allowed, validate_learning_bundle,
+    assert_local_learning_execution_allowed, rights_readback_binding,
 )
 
 DATASET_NAME = "DebugAI Orchestration Distillation Dataset"
@@ -93,7 +94,7 @@ def _prompt(value: Any) -> str:
     return " ".join(value.casefold().split())
 
 
-def inspect_bundle(raw: bytes, expected_sha: str) -> tuple[dict, list[dict]]:
+def _inspect_audited_bundle(raw: bytes, expected_sha: str) -> tuple[dict, list[dict]]:
     """Verify exact archive and manifest; derive metadata, never expose labels."""
     if not raw or len(raw) > MAX_ORIGIN_BYTES or sha(raw) != expected_sha.lower():
         fail("LEARNING_DATASET_ARCHIVE_SHA_OR_SIZE_INVALID")
@@ -183,6 +184,21 @@ def inspect_bundle(raw: bytes, expected_sha: str) -> tuple[dict, list[dict]]:
     return manifest, records
 
 
+def inspect_bundle(raw, expected_sha):
+    from learning_asset_original_intake import SCHEMA, inspect
+    if len(raw) <= MAX_ORIGIN_BYTES and sha(raw) == expected_sha.lower():
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                i=z.getinfo("dataset_manifest.json")
+                if i.file_size <= 1024*1024:
+                    manifest=_json(z.read(i))
+                    if isinstance(manifest,dict) and manifest.get("schema")==SCHEMA:
+                        return inspect(raw,expected_sha.lower())
+        except (zipfile.BadZipFile,KeyError):
+            pass
+    return _inspect_audited_bundle(raw,expected_sha)
+
+
 def _real_dir(path: Path) -> Path:
     try:
         st = path.lstat()
@@ -264,22 +280,158 @@ def _validate_ledger(db, version, archive_sha, raw, manifest, records):
         fail("LEARNING_STORE_INDEX_MISMATCH")
 
 
-def _audit_all(db):
+def _audit_all(db, on_verified=None):
     if db.execute("PRAGMA user_version").fetchone()[0] != STORE_SCHEMA:
         fail("LEARNING_STORE_SCHEMA_UNSUPPORTED")
     if db.execute("PRAGMA integrity_check").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
         fail("LEARNING_STORE_INTEGRITY_FAILED")
-    for version, digest, raw in db.execute("SELECT version,archive_sha,archive FROM datasets"):
+    for version, digest, raw in db.execute("SELECT version,archive_sha,archive FROM datasets ORDER BY version"):
         manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
             fail("LEARNING_STORE_VERSION_MISMATCH")
         _validate_ledger(db, version, digest, raw, manifest, records)
+        if on_verified is not None:
+            on_verified(manifest, records, digest)
+
+
+def _candidate_registration_receipt(manifest, records, archive_sha):
+    # Derived from the independently reopened/audited durable SQLite rows.
+    # Stable across re-registration; does not certify learning rights.
+    assets=[{"asset_id":r["learning_asset_id"],"source_sha256":r["source_sha256"],
+             "scenario_group":r["example_group_id"],"split":r["split"],
+             "provenance":r["provenance"]} for r in _sorted(records)]
+    body={"schema":"gace.kb.candidate-registration-readback.v1",
+          "dataset_version":manifest["version"],"archive_sha256":archive_sha,
+          "manifest_sha256":sha(_dump(manifest).encode()),
+          "asset_count":len(assets),"assets_sha256":sha(_dump(assets).encode()),
+          "authority":"CANDIDATE_STORAGE_ONLY"}
+    return {**body,"receipt_sha256":sha(_dump(body).encode())}
+
+
+def stable_asset_identity(record):
+    # Content identity across dataset versions, without replacing existing IDs.
+    body={k:record[k] for k in ("case_id","example_group_id","split","source_sha256")}
+    return sha(_dump(body).encode())
+
+
+def _snapshot_candidate_groups(db):
+    # Repeat isolation checks on the actual readback, not just on insertion.
+    # Dedup only exact identities, scenario groups and normalized prompt hash;
+    # semantic family evidence remains an independent verification requirement.
+    rows=db.execute("SELECT metadata FROM (SELECT a.* FROM assets a JOIN datasets d ON a.version=d.version WHERE d.archive_sha <> 'c96907f0b9c70110c7697e6be76b26b6680bb210977f1881826167aa76e10643') AS assets ORDER BY asset_id").fetchall()
+    records=[_json(r[0].encode()) for r in rows]
+    splits={}
+    for r in records:
+        keys=(("case",r["case_id"]),("scenario",r["example_group_id"]),
+              ("source",r["source_sha256"]),("prompt",r["provenance"]["prompt_sha256"]))
+        for key in keys:
+            if key in splits and splits[key]!=r["split"]:
+                fail("LEARNING_SNAPSHOT_SPLIT_CONFLICT")
+            splits[key]=r["split"]
+    train=[r for r in records if r["split"]=="train" and r["provenance"]["kind"] in ("sft","recovery")]
+    parent=list(range(len(train)))
+    def find(i):
+        while parent[i]!=i:
+            parent[i]=parent[parent[i]]
+            i=parent[i]
+        return i
+    seen={}
+    for i,r in enumerate(train):
+        keys=(("identity",stable_asset_identity(r)),("group",r["example_group_id"]),
+              ("prompt",r["provenance"]["prompt_sha256"]))
+        for key in keys:
+            if key in seen:
+                a,b=find(i),find(seen[key])
+                parent[max(a,b)]=min(a,b)
+            else:seen[key]=i
+    groups={}
+    for i,r in enumerate(train):
+        groups.setdefault(find(i),[]).append({"asset_id":r["learning_asset_id"],
+                "stable_identity":stable_asset_identity(r)})
+    members=sorted([sorted(v,key=lambda r:r["asset_id"]) for v in groups.values()],
+                   key=lambda g:g[0]["asset_id"])
+    # The readback is a commitment to the complete candidate metadata,
+    # not a permission to export labels or an independently accepted holdout.
+    def split_commitment(split):
+        selected=[r for r in records if r["split"]==split]
+        return len(selected), sha(_dump(selected).encode()) if selected else None
+    eval_count, eval_digest=split_commitment("eval")
+    holdout_count, holdout_digest=split_commitment("holdout")
+    return {"candidate_provenance_sha256":sha(_dump(records).encode()),
+            "evaluation_candidate_count":eval_count,
+            "evaluation_candidate_sha256":eval_digest,
+            "holdout_candidate_count":holdout_count,
+            "holdout_candidate_sha256":holdout_digest,
+            "holdout_sha256":None,
+            "holdout_status":"NOT_INDEPENDENTLY_VERIFIED" if holdout_count else "NOT_REGISTERED",
+            "unique_candidate_groups":len(members),
+            "duplicate_candidate_count":len(train)-len(members),
+            "candidate_groups_sha256":sha(_dump(members).encode()),
+            "evaluation_isolation":"PASS_EXACT_CASE_GROUP_SOURCE_PROMPT"}
+
+
+def audit_dataset_gate(root, target_model):
+    """Read-only admission audit, not a trainer export or rights issuer.
+    No evaluation payload is read out. Absent owner proof excludes the affected
+    candidate. Never fabricate a formal dataset hash for an empty selection.
+    """
+    if not isinstance(target_model,str) or not target_model.strip():
+        fail("LEARNING_RIGHTS_MODEL_REQUIRED")
+    db=_connect(root)
+    try:
+        db.execute("BEGIN")
+        receipts=[]
+        _audit_all(db, lambda manifest,records,digest: receipts.append(_candidate_registration_receipt(manifest,records,digest)))
+        group_audit=_snapshot_candidate_groups(db)
+        candidates=[]; counts={}; unverified={"sft":0,"recovery":0}
+        def exclude(code):counts[code]=counts.get(code,0)+1
+        for raw,split in db.execute("SELECT metadata,split FROM assets ORDER BY asset_id"):
+            record=_json(raw.encode())
+            from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
+            if record["provenance"]["archive_sha256"]==EXCLUDED_ARCHIVE_SHA:
+                exclude("MASTER_SOURCE_EXCLUDED")
+                continue
+            if split!="train":
+                exclude("EVALUATION_ISOLATED")
+                continue
+            if record["provenance"]["kind"] not in ("sft","recovery"):
+                exclude("NON_SFT_RECOVERY")
+                continue
+            binding=rights_readback_binding(record,purpose="local_learning",target_model=target_model)
+            candidates.append(binding)
+            # Candidate metadata and teacher assertions are not independent
+            # verification or execution evidence. Keep both origins excluded,
+            # even if a legacy rights check unexpectedly returns.
+            unverified[record["provenance"]["kind"]]+=1
+            try:
+                assert_local_learning_execution_allowed(record)
+            except LearningAssetContractError as exc:
+                exclude(str(exc))
+                continue
+            # Defensive: the legacy gate returns no authenticated receipt or
+            # independent acceptance, so a permissive flag cannot admit rows.
+            exclude("LEARNING_OWNER_RECEIPT_AND_INDEPENDENT_ACCEPTANCE_REQUIRED")
+        body={"schema":"gace.kb.dataset-gate-audit.v1","target_model":target_model,
+              "candidate_registration_receipts":receipts,
+              "candidate_bindings_sha256":sha(_dump(candidates).encode()),
+              "candidate_count":len(candidates),"excluded_counts":counts,
+              **group_audit,
+              "independent_verification_status":"NOT_CONNECTED",
+              "unverified_candidate_counts":unverified,
+              "teacher_output_admitted_count":0,
+              "execution_verified_recovery_admitted_count":0,
+              "admitted_count":0,"dataset_sha256":None,"rights_receipts":[],
+              "status":"BLOCKED_RIGHTS_OWNER"}
+        return {**body,"audit_sha256":sha(_dump(body).encode())}
+    finally:
+        db.close()
 
 
 def _summary(manifest, records, digest, status):
     return {"status": status, "dataset_version": manifest["version"], "archive_sha256": digest,
             "records": len(records), "counts": {k: manifest["counts"][k] for k in ("sft","recovery","preference_pairs","evaluation","unique_training_scenarios")},
-            "verification_state": "candidate", "rights_ledger": "NOT_CONNECTED", "kb_search_eligible": False}
+            "verification_state": "candidate", "rights_ledger": "NOT_CONNECTED", "kb_search_eligible": False,
+            "registration_receipt": _candidate_registration_receipt(manifest, records, digest)}
 
 
 def register(root: Path, source: Path, expected_sha: str):
@@ -288,6 +440,8 @@ def register(root: Path, source: Path, expected_sha: str):
         fail("LEARNING_DATASET_SOURCE_UNSAFE")
     with source.open("rb") as handle:
         raw = handle.read(MAX_ORIGIN_BYTES + 1)
+    from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
+    if sha(raw)==EXCLUDED_ARCHIVE_SHA:fail("LEARNING_STORE_SOURCE_EXCLUDED")
     manifest, records = inspect_bundle(raw, expected_sha)
     version, digest = manifest["version"], sha(raw)
     db = _connect(root, True)
@@ -334,29 +488,57 @@ def register(root: Path, source: Path, expected_sha: str):
     return _summary(manifest, records, digest, status)
 
 
-def get_candidate(root: Path, asset_id: str, *, include_local_review_payload=False):
-    """Local candidate readback. Evaluation records are never returned by this entrypoint."""
-    _id(asset_id)
+def _candidate_from_snapshot(db, asset_id, include_local_review_payload, archives, members):
+    row = db.execute("SELECT a.metadata,a.split,a.version FROM assets a JOIN datasets d ON d.version=a.version WHERE a.asset_id=?", (asset_id,)).fetchone()
+    if row is None:
+        fail("LEARNING_STORE_ASSET_NOT_FOUND")
+    if row[1] != "train":
+        fail("LEARNING_STORE_EVALUATION_ISOLATED")
+    record = json.loads(row[0])
+    from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
+    if record["provenance"]["archive_sha256"] == EXCLUDED_ARCHIVE_SHA:
+        fail("LEARNING_STORE_SOURCE_EXCLUDED")
+    if not include_local_review_payload:
+        return record
+    prov = record["provenance"]
+    version = row[2]
+    key = (version, prov["member"])
+    if key not in members:
+        if version not in archives:
+            raw, = db.execute("SELECT archive FROM datasets WHERE version=?", (version,)).fetchone()
+            archives[version] = raw
+        with zipfile.ZipFile(io.BytesIO(archives[version])) as archive:
+            members[key] = archive.read(prov["member"]).splitlines(keepends=True)
+    line = members[key][prov["line"]-1]
+    if sha(line) != record["source_sha256"]:
+        fail("LEARNING_STORE_ORIGIN_READBACK_MISMATCH")
+    return {"metadata": record, "local_review_only": _json(line)}
+
+
+def get_candidate_batch(root: Path, asset_ids, *, include_local_review_payload=False):
+    """Local review only. All-or-nothing reads from one audited SQLite snapshot.
+    No execution, export or rights grant. No persistent validation cache.
+    """
+    if not isinstance(asset_ids, (list, tuple)) or not asset_ids:
+        fail("LEARNING_STORE_BATCH_IDS_INVALID")
+    ids = tuple(asset_ids)
+    for asset_id in ids:
+        _id(asset_id)
+    if len(set(ids)) != len(ids):
+        fail("LEARNING_STORE_BATCH_DUPLICATE_ID")
     db = _connect(root)
     try:
         db.execute("BEGIN")
         _audit_all(db)
-        row = db.execute("SELECT a.metadata,a.split,d.archive FROM assets a JOIN datasets d ON d.version=a.version WHERE a.asset_id=?", (asset_id,)).fetchone()
-        if row is None:
-            fail("LEARNING_STORE_ASSET_NOT_FOUND")
-        if row[1] != "train":
-            fail("LEARNING_STORE_EVALUATION_ISOLATED")
-        record = json.loads(row[0])
-        if not include_local_review_payload:
-            return record
-        prov = record["provenance"]
-        with zipfile.ZipFile(io.BytesIO(row[2])) as archive:
-            line = archive.read(prov["member"]).splitlines(keepends=True)[prov["line"]-1]
-        if sha(line) != record["source_sha256"]:
-            fail("LEARNING_STORE_ORIGIN_READBACK_MISMATCH")
-        return {"metadata": record, "local_review_only": _json(line)}
+        archives, members = {}, {}
+        return [_candidate_from_snapshot(db, asset_id, include_local_review_payload, archives, members) for asset_id in ids]
     finally:
         db.close()
+
+
+def get_candidate(root: Path, asset_id: str, *, include_local_review_payload=False):
+    """Local candidate readback. Evaluation records are never returned by this entrypoint."""
+    return get_candidate_batch(root, [asset_id], include_local_review_payload=include_local_review_payload)[0]
 
 
 def get_training_input(root: Path, asset_id: str):
@@ -386,15 +568,64 @@ def get_training_input(root: Path, asset_id: str):
     return {k: row[k] for k in fields}
 
 
+
+_REVIEW_LABEL_KEYS = frozenset({"expected_decision","expected_recovery","action_plan","preferred_action","dispreferred_action","correction","verification","completion_criteria","teacher_output","target","answer","messages","assistant","chosen","rejected","ground_truth"})
+
+def _check_review_evidence(value):
+    if isinstance(value,dict):
+        for key,item in value.items():
+            if key.casefold() in _REVIEW_LABEL_KEYS:
+                fail("LEARNING_REVIEW_NESTED_LABEL")
+            _check_review_evidence(item)
+    elif isinstance(value,list):
+        for item in value:
+            _check_review_evidence(item)
+
+def _project_original_review(stored, asset_id):
+    """Candidate input, never a trusted right or independent acceptance."""
+    from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
+    m,row=stored["metadata"],stored["local_review_only"]
+    p=m["provenance"]
+    if (m["learning_asset_id"]!=asset_id or m["case_id"]!=row.get("id")
+        or m["split"]!="train" or m["verification_state"]!="candidate"
+        or p["origin"]!="owner_original_upload" or p["archive_sha256"]==EXCLUDED_ARCHIVE_SHA
+        or p["kind"] not in ("sft","recovery") or m["example_group_id"]!="prompt:"+p["prompt_sha256"]
+        or not all(re.fullmatch("[a-f0-9]{64}",x) for x in (m["source_sha256"],p["archive_sha256"],p["prompt_sha256"]))):
+        fail("LEARNING_ORIGINAL_REVIEW_METADATA_INVALID")
+    data={}
+    for key in ("instruction","context"):
+        value=row.get(key)
+        if not isinstance(value,str) or not value.strip():
+            fail("LEARNING_ORIGINAL_REVIEW_FIELD_INVALID")
+        data[key]=value
+    if sha(_prompt(data["instruction"]).encode())!=p["prompt_sha256"]:
+        fail("LEARNING_ORIGINAL_REVIEW_PROMPT_MISMATCH")
+    if "evidence" in row:
+        if not isinstance(row["evidence"],(str,list,dict)):
+            fail("LEARNING_ORIGINAL_REVIEW_EVIDENCE_INVALID")
+        _check_review_evidence(row["evidence"])
+        data["evidence"]=row["evidence"]
+    if p["kind"]=="recovery":
+        for key in ("failure_mode","failed_action","failure_signal"):
+            if key in row:
+                if not isinstance(row[key],str):
+                    fail("LEARNING_ORIGINAL_REVIEW_FIELD_INVALID")
+                data[key]=row[key]
+    body={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":asset_id,"case_id":m["case_id"],"dataset_version":m["dataset_version"],"source_sha256":m["source_sha256"],"archive_sha256":p["archive_sha256"],"example_group_id":m["example_group_id"],"kind":p["kind"],"review_input":data,"authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+    return {**body,"review_sha256":sha(json.dumps(body,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode())}
+
+def get_original_review_batch(root: Path, asset_ids):
+    """One audited local snapshot; no trainer or teacher authorization."""
+    stored=get_candidate_batch(root,asset_ids,include_local_review_payload=True)
+    return [_project_original_review(row,asset_id) for row,asset_id in zip(stored,asset_ids)]
+
+
 def verify(root: Path):
     db = _connect(root)
     try:
         db.execute("BEGIN")
-        _audit_all(db)
         result = []
-        for digest, raw in db.execute("SELECT archive_sha,archive FROM datasets ORDER BY version"):
-            manifest, records = inspect_bundle(raw, digest)
-            result.append(_summary(manifest, records, digest, "VERIFIED"))
+        _audit_all(db, lambda manifest,records,digest: result.append(_summary(manifest,records,digest,"VERIFIED")))
         return {"status": "PASS", "datasets": result}
     finally:
         db.close()
@@ -411,6 +642,8 @@ def main():
     get.add_argument("--id", required=True)
     get.add_argument("--view", choices=("metadata", "training-input"), default="metadata")
     sub.add_parser("verify")
+    gate = sub.add_parser("audit-dataset-gate")
+    gate.add_argument("--target-model", required=True)
     args = parser.parse_args()
     try:
         if args.action == "register":
@@ -418,6 +651,8 @@ def main():
         elif args.action == "get":
             result = (get_training_input(args.kb_root,args.id) if args.view == "training-input"
                       else get_candidate(args.kb_root,args.id))
+        elif args.action == "audit-dataset-gate":
+            result = audit_dataset_gate(args.kb_root,args.target_model)
         else:
             result = verify(args.kb_root)
         print(_dump(result))

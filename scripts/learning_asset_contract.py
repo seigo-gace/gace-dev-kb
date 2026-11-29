@@ -217,8 +217,57 @@ def validate_learning_asset_record(record: object) -> dict[str, Any]:
 
 
 def _deny_execution_rights_not_connected() -> None:
-    if not RIGHTS_LEDGER_READBACK_CONNECTED:
-        raise LearningAssetContractError("LEARNING_RIGHTS_CONFIRMATION_NOT_CONNECTED")
+    # A boolean, caller-provided receipt or syntactically valid proof cannot
+    # authorize execution. The real rights-owner transport is not connected.
+    raise LearningAssetContractError("LEARNING_RIGHTS_CONFIRMATION_NOT_CONNECTED")
+
+
+def rights_readback_binding(record, *, purpose, target_model, provider=None):
+    """Required binding for a future authenticated owner readback; NOT a grant."""
+    validate_learning_asset_record(record)
+    if purpose not in ("local_learning","external_teacher_transmission"):
+        raise LearningAssetContractError("LEARNING_RIGHTS_PURPOSE_INVALID")
+    if not isinstance(target_model,str) or not target_model.strip():
+        raise LearningAssetContractError("LEARNING_RIGHTS_MODEL_REQUIRED")
+    if record["split"]!="train":
+        raise LearningAssetContractError("LEARNING_RIGHTS_SPLIT_DENIED")
+    if ((purpose=="local_learning" and provider is not None) or
+        (purpose=="external_teacher_transmission" and provider!="deepseek/deepseek-v4.1-flash-1017")):
+        raise LearningAssetContractError("LEARNING_RIGHTS_PROVIDER_INVALID")
+    provenance=record.get("provenance")
+    if not isinstance(provenance,dict) or not provenance.get("origin"):
+        raise LearningAssetContractError("LEARNING_RIGHTS_SOURCE_REQUIRED")
+    source=json.dumps(provenance,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False)
+    return {"asset_id":record["learning_asset_id"],"dataset_version":record["dataset_version"],
+            "asset_sha256":record["source_sha256"].lower(),"source_binding_sha256":hashlib.sha256(source.encode()).hexdigest(),
+            "scenario_group":record["example_group_id"],"split":record["split"],
+            "purpose":purpose,"target_model":target_model,"provider":provider}
+
+
+def validate_rights_readback_shape(record, receipt, *, purpose, target_model, now, provider=None):
+    """Validate proposed owner receipt fields only. Never grants learning.
+    Receipt issuer/authentication/revocation readback must be supplied by the
+    existing physical rights owner, not this validator or the KB caller.
+    """
+    binding=rights_readback_binding(record,purpose=purpose,target_model=target_model,provider=provider)
+    fields={"schema","binding","receipt_id","owner_id","evidence_sha256",
+            "issued_at","expires_at","revocation_state","decision"}
+    if not isinstance(receipt,dict) or set(receipt)!=fields or receipt.get("schema")!="gace.rights-confirmation.v1":
+        raise LearningAssetContractError("LEARNING_RIGHTS_RECEIPT_INVALID")
+    if receipt["binding"]!=binding:
+        raise LearningAssetContractError("LEARNING_RIGHTS_BINDING_MISMATCH")
+    if (not isinstance(receipt["receipt_id"],str) or not ID_RE.fullmatch(receipt["receipt_id"])
+        or not isinstance(receipt["owner_id"],str) or not ID_RE.fullmatch(receipt["owner_id"])
+        or receipt["owner_id"] in ("self","anonymous","teacher_model")
+        or not isinstance(receipt["evidence_sha256"],str) or not SHA256_RE.fullmatch(receipt["evidence_sha256"])):
+        raise LearningAssetContractError("LEARNING_RIGHTS_RECEIPT_INVALID")
+    if (type(now) is not int or type(receipt["issued_at"]) is not int or type(receipt["expires_at"]) is not int
+        or not 0<receipt["issued_at"]<=now<receipt["expires_at"]):
+        raise LearningAssetContractError("LEARNING_RIGHTS_RECEIPT_EXPIRED_OR_INVALID")
+    if receipt["decision"]!="allowed" or receipt["revocation_state"]!="not_revoked":
+        raise LearningAssetContractError("LEARNING_RIGHTS_RECEIPT_DENIED")
+    return {"status":"SHAPE_VALID_NOT_AUTHORIZED","binding":binding}
+
 
 
 def validate_learning_bundle(

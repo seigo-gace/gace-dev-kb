@@ -190,3 +190,126 @@ os._exit(91)
 
 if __name__=='__main__':
     unittest.main()
+
+class DatasetGateReadbackTests(unittest.TestCase):
+    setUp=LearningStoreTests.setUp
+    tearDown=LearningStoreTests.tearDown
+    put=LearningStoreTests.put
+
+    def test_registration_receipt_stable_after_reopen_and_reregister(self):
+        raw=bundle()
+        a=self.put(raw)["registration_receipt"]
+        b=self.put(raw)["registration_receipt"]
+        c=store.verify(self.root)["datasets"][0]["registration_receipt"]
+        self.assertEqual(a,b);self.assertEqual(b,c)
+        self.assertEqual(a["authority"],"CANDIDATE_STORAGE_ONLY")
+
+    def test_audit_excludes_only_by_explicit_reason_and_no_dataset_hash(self):
+        self.put(bundle())
+        db=self.root/"data/learning/learning-assets.sqlite3"
+        before=store.sha(db.read_bytes())
+        a=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")
+        self.assertEqual(a,store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B"))
+        self.assertEqual(a["candidate_count"],2)
+        self.assertEqual(a["admitted_count"],0)
+        self.assertEqual(a["excluded_counts"],{"LEARNING_RIGHTS_CONFIRMATION_NOT_CONNECTED":2,
+            "EVALUATION_ISOLATED":1,"NON_SFT_RECOVERY":1})
+        self.assertIsNone(a["dataset_sha256"])
+        self.assertEqual(a["rights_receipts"],[])
+        self.assertEqual(store.sha(db.read_bytes()),before)
+
+    def test_permissive_flag_does_not_authorize(self):
+        self.put(bundle())
+        from learning_asset_contract import assert_local_learning_execution_allowed
+        record=store.get_candidate(self.root,"debugai-v0.3:case-1")
+        with patch("learning_asset_contract.RIGHTS_LEDGER_READBACK_CONNECTED",True):
+            with self.assertRaisesRegex(LearningAssetContractError,"NOT_CONNECTED"):
+                assert_local_learning_execution_allowed(record)
+        with patch.object(store,"assert_local_learning_execution_allowed",return_value=None):
+            a=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")
+            self.assertEqual(a["admitted_count"],0)
+            self.assertEqual(a["excluded_counts"]["LEARNING_OWNER_RECEIPT_AND_INDEPENDENT_ACCEPTANCE_REQUIRED"],2)
+
+    def test_rights_binding_shape_never_authorizes(self):
+        self.put(bundle())
+        from learning_asset_contract import rights_readback_binding, validate_rights_readback_shape
+        r=store.get_candidate(self.root,"debugai-v0.3:case-1")
+        kw={"purpose":"local_learning","target_model":"Qwen/Qwen3.5-4B"}
+        binding=rights_readback_binding(r,**kw)
+        fixture={"schema":"gace.rights-confirmation.v1","binding":binding,
+             "receipt_id":"test-fixture","owner_id":"fixture-owner","evidence_sha256":"a"*64,
+             "issued_at":10,"expires_at":20,"revocation_state":"not_revoked","decision":"allowed"}
+        self.assertEqual(validate_rights_readback_shape(r,fixture,now=15,**kw)["status"],"SHAPE_VALID_NOT_AUTHORIZED")
+        with self.assertRaisesRegex(LearningAssetContractError,"NOT_CONNECTED"):
+            assert_local_learning_execution_allowed(r,rights_confirmation=fixture)
+        for key,value,code in (("expires_at",15,"EXPIRED"),("revocation_state","revoked","DENIED"),
+                               ("decision","denied","DENIED"),("binding",{**binding,"asset_sha256":"0"*64},"BINDING_MISMATCH")):
+            with self.subTest(key=key),self.assertRaisesRegex(LearningAssetContractError,code):
+                validate_rights_readback_shape(r,{**fixture,key:value},now=15,**kw)
+        ext={"purpose":"external_teacher_transmission","target_model":"Qwen/Qwen3.5-4B"}
+        with self.assertRaisesRegex(LearningAssetContractError,"PROVIDER_INVALID"):
+            rights_readback_binding(r,provider="unknown",**ext)
+        self.assertNotEqual(rights_readback_binding(r,provider="deepseek/deepseek-v4.1-flash-1017",**ext),binding)
+
+    def test_snapshot_dedup_across_dataset_versions_preserves_all_sources(self):
+        self.put(bundle("0.3"))
+        self.put(bundle("0.4"))
+        a=store.get_candidate(self.root,"debugai-v0.3:case-1")
+        b=store.get_candidate(self.root,"debugai-v0.4:case-1")
+        self.assertNotEqual(a["learning_asset_id"],b["learning_asset_id"])
+        self.assertEqual(store.stable_asset_identity(a),store.stable_asset_identity(b))
+        result=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")
+        self.assertEqual(result["candidate_count"],4)
+        self.assertEqual(result["unique_candidate_groups"],2)
+        self.assertEqual(result["duplicate_candidate_count"],2)
+        self.assertEqual(result["evaluation_isolation"],"PASS_EXACT_CASE_GROUP_SOURCE_PROMPT")
+        self.assertEqual(result["excluded_counts"]["LEARNING_RIGHTS_CONFIRMATION_NOT_CONNECTED"],4)
+        self.assertEqual(result["admitted_count"],0)
+        self.assertEqual(len(result["candidate_registration_receipts"]),2)
+        self.assertIsNone(result["dataset_sha256"])
+
+    def test_candidate_evaluation_commitment_does_not_invent_holdout(self):
+        self.put(bundle())
+        a=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")
+        with closing(sqlite3.connect(self.root/"data/learning/learning-assets.sqlite3")) as db:
+            rows=[json.loads(row[0]) for row in db.execute("SELECT metadata FROM assets ORDER BY asset_id")]
+        expected=store.sha(store._dump([r for r in rows if r["split"]=="eval"]).encode())
+        self.assertEqual(a["evaluation_candidate_sha256"],expected)
+        self.assertEqual(a["candidate_provenance_sha256"],store.sha(store._dump(rows).encode()))
+        self.assertEqual(a["evaluation_candidate_count"],1)
+        self.assertEqual(a["holdout_candidate_count"],0)
+        self.assertIsNone(a["holdout_candidate_sha256"])
+        self.assertIsNone(a["holdout_sha256"])
+        self.assertEqual(a["holdout_status"],"NOT_REGISTERED")
+        self.assertNotIn("secret label",json.dumps(a))
+        self.assertEqual(a,store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B"))
+
+    def test_unverified_teacher_and_unexecuted_or_failed_recovery_never_admitted(self):
+        def mark(rows):
+            rows["candidates/training_sft.jsonl"][0].update(teacher_model="deepseek",verification_status="teacher_correction")
+            rows["candidates/training_recovery.jsonl"][0].update(verification_status="not_executed")
+        self.put(bundle(edit=mark))
+        def failed(rows):
+            mark(rows)
+            rows["candidates/training_recovery.jsonl"][0].update(verification_status="failed")
+        self.put(bundle("0.4",edit=failed))
+        with patch.object(store,"assert_local_learning_execution_allowed",return_value=None):
+            a=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")
+        self.assertEqual(a["unverified_candidate_counts"],{"sft":2,"recovery":2})
+        self.assertEqual(a["teacher_output_admitted_count"],0)
+        self.assertEqual(a["execution_verified_recovery_admitted_count"],0)
+        self.assertEqual(a["independent_verification_status"],"NOT_CONNECTED")
+        self.assertEqual(a["admitted_count"],0)
+        self.assertIsNone(a["dataset_sha256"])
+
+    def test_snapshot_rejects_cross_split_readback_even_if_insertion_bypassed(self):
+        self.put(bundle())
+        with closing(sqlite3.connect(self.root/"data/learning/learning-assets.sqlite3")) as db:
+            r=json.loads(db.execute("SELECT metadata FROM assets WHERE split='eval'").fetchone()[0])
+            r["example_group_id"]="group-1"
+            db.execute("UPDATE assets SET metadata=? WHERE split='eval'",(store._dump(r),))
+            db.commit()
+            with self.assertRaisesRegex(LearningAssetContractError,"SNAPSHOT_SPLIT_CONFLICT"):
+                store._snapshot_candidate_groups(db)
+        with self.assertRaisesRegex(LearningAssetContractError,"READBACK_MISMATCH"):
+            store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")

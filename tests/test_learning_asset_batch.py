@@ -1,0 +1,54 @@
+"""Regression coverage for the existing store single-snapshot batch reader."""
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from unittest.mock import patch
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"scripts"))
+import learning_asset_store as store
+from learning_asset_contract import LearningAssetContractError
+from test_learning_asset_store import bundle
+
+class CandidateBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=pathlib.Path(self.temp.name)
+        (self.root/"data").mkdir()
+        raw=bundle()
+        archive=self.root/"input.zip"
+        archive.write_bytes(raw)
+        store.register(self.root,archive,store.sha(raw))
+        self.ids=["debugai-v0.3:case-1","debugai-v0.3:case-2"]
+
+    def test_same_snapshot_one_audit_and_order(self):
+        expected=[store.get_candidate(self.root,i,include_local_review_payload=True) for i in reversed(self.ids)]
+        with patch.object(store,"_audit_all",wraps=store._audit_all) as audit:
+            actual=store.get_candidate_batch(self.root,list(reversed(self.ids)),include_local_review_payload=True)
+            self.assertEqual(audit.call_count,1)
+        self.assertEqual(actual,expected)
+        self.assertEqual(store.get_candidate_batch(self.root,self.ids),[x["metadata"] for x in reversed(expected)])
+
+    def test_atomic_failure_and_validation(self):
+        cases=[([self.ids[0],"debugai-v0.3:eval-1"],"EVALUATION_ISOLATED"),
+               ([self.ids[0],"debugai-v0.3:missing"],"ASSET_NOT_FOUND"),
+               ([self.ids[0],self.ids[0]],"BATCH_DUPLICATE_ID"),
+               ([],"BATCH_IDS_INVALID")]
+        for ids,code in cases:
+            with self.subTest(code=code):
+                with self.assertRaisesRegex(LearningAssetContractError,code):
+                    store.get_candidate_batch(self.root,ids,include_local_review_payload=True)
+        self.assertEqual(len(store.get_candidate_batch(self.root,self.ids)),2)
+
+    def test_tamper_rejected_before_return(self):
+        path=self.root/"data"/"learning"/"learning-assets.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE assets SET origin_sha='bad' WHERE case_id='case-2'")
+            db.commit()
+        with self.assertRaisesRegex(LearningAssetContractError,"INDEX_MISMATCH"):
+            store.get_candidate_batch(self.root,self.ids,include_local_review_payload=True)
+
+if __name__=="__main__":
+    unittest.main()
