@@ -6,6 +6,7 @@ import io, json, re, stat, zipfile, hashlib
 from pathlib import PurePosixPath
 from learning_asset_contract import SCHEMA_VERSION, assert_isolated_storage_allowed, validate_learning_bundle, LearningAssetContractError
 SCHEMA = "gace.kb.original-source-intake.v1"
+GENERIC_SCHEMA = "gace.kb.original-source-intake.v2"
 EXCLUDED_ARCHIVE_SHA = "c96907f0b9c70110c7697e6be76b26b6680bb210977f1881826167aa76e10643"
 ROLE = {"training_sft":"sft", "training_recovery":"recovery", "training_preference":"preference_pairs", "evaluation":"evaluation", "sources":"sources", "original_text":"original_text"}
 EXPECTED = {
@@ -76,6 +77,73 @@ def build(originals):
         for n,raw in sorted(_derive_members(originals).items()):
             info=zipfile.ZipInfo(n,(2026,11,29,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,raw)
     return buf.getvalue()
+
+# Historical owner exclusion, not an allow-list of future data.
+EXCLUDED_PILOT_DIGESTS=frozenset({
+    "d7bd1f347d6f1a766e3589b4986c43a196a0b592245552878b0c87e294634f0e",
+    "14513d5ac15b3e4706cf18654748a4b30f132f11978f941a259307b8c2b04481",
+    "464f9d83c74c7924c21620ad592b082e712791cefa4edbfc2b16f957bc42361f",
+    "fa015dfddc380d0858967b7b97838dffbb82591cbaeca2696ef00fe263613fc5",
+})
+def excluded_digests():
+    return EXCLUDED_PILOT_DIGESTS | {EXCLUDED_ARCHIVE_SHA}
+
+def safe_jsonl_name(name):
+    if not isinstance(name,str) or not name.endswith(".jsonl"):
+        fail("ORIGINAL_MANIFEST_MEMBER_NAME")
+    p=PurePosixPath(name)
+    if p.is_absolute() or p.as_posix()!=name or ".." in p.parts or "\\" in name or ":" in name:
+        fail("ORIGINAL_MANIFEST_MEMBER_NAME")
+    return p
+
+def _generic_manifest(version, descriptors, members):
+    """Validate declared source bytes and derive counts; never infer usage rights."""
+    if not isinstance(version,str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+){1,5}",version) or len(version)>40:
+        fail("ORIGINAL_MANIFEST_VERSION")
+    if not isinstance(descriptors,dict) or not 1<=len(descriptors)<=31 or set(descriptors)!=set(members):
+        fail("ORIGINAL_MANIFEST_MEMBER_SET")
+    if sum(len(raw) for raw in members.values())>128*1024*1024:
+        fail("ORIGINAL_ARCHIVE_LIMIT")
+    counts={k:0 for k in ("sft","recovery","preference_pairs","evaluation","sources","holdout")}
+    groups=set()
+    excluded=excluded_digests()
+    for name,d in descriptors.items():
+        safe_jsonl_name(name)
+        if not isinstance(d,dict) or set(d)!={"role","source_id","sha256","bytes","count","lineage_sha256"}:
+            fail("ORIGINAL_MANIFEST_DESCRIPTOR")
+        role=d["role"];source_id=d["source_id"];lineage=d["lineage_sha256"]
+        if role not in {"training_sft","training_recovery","training_preference","evaluation","sources","holdout"}:
+            fail("ORIGINAL_MANIFEST_ROLE")
+        if not isinstance(source_id,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",source_id):
+            fail("ORIGINAL_MANIFEST_SOURCE_ID")
+        if not isinstance(lineage,list) or len(lineage)>128 or not all(isinstance(x,str) and re.fullmatch("[a-f0-9]{64}",x) for x in lineage):
+            fail("ORIGINAL_MANIFEST_LINEAGE")
+        raw=members[name]
+        if not isinstance(raw,bytes) or len(raw)>32*1024*1024 or type(d["bytes"]) is not int or d["bytes"]!=len(raw) or d["sha256"]!=sha(raw):
+            fail("ORIGINAL_MEMBER_HASH")
+        if d["sha256"] in excluded or excluded.intersection(lineage) or any(x.encode() in raw.lower() for x in excluded):
+            fail("ORIGINAL_SOURCE_EXCLUDED")
+        kind=ROLE.get(role,role)
+        parsed=list(rows(raw))
+        if type(d["count"]) is not int or d["count"]<1 or d["count"]!=len(parsed):
+            fail("ORIGINAL_SOURCE_COUNT_MISMATCH")
+        counts[kind]+=len(parsed)
+        if kind in {"sft","recovery"}:
+            for _,row in parsed:
+                if not isinstance(row.get("instruction"),str) or not row["instruction"].strip() or not isinstance(row.get("context"),str) or not row["context"].strip():
+                    fail("ORIGINAL_MANIFEST_REVIEW_FIELDS")
+                groups.add(sha(" ".join(row["instruction"].casefold().split()).encode()))
+    counts["unique_training_scenarios"]=len(groups)
+    return {"schema":GENERIC_SCHEMA,"dataset_name":"DebugAI Orchestration Distillation Dataset","version":version,"training_status":"candidate_original_unverified","independent_eval_required":True,"files":descriptors,"counts":counts,"group_basis":"exact_normalized_instruction_only_not_semantic_verification"}
+
+def build_generic(version,descriptors,members):
+    manifest=_generic_manifest(version,descriptors,members)
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as z:
+        for name,raw in sorted({**members,"dataset_manifest.json":json.dumps(manifest,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()}.items()):
+            info=zipfile.ZipInfo(name);info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,raw)
+    return buf.getvalue()
+
 def inspect(raw,expected_sha):
     if not raw or len(raw)>32*1024*1024 or sha(raw)!=expected_sha: fail("ORIGINAL_ARCHIVE_HASH")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -86,24 +154,28 @@ def inspect(raw,expected_sha):
             if p.is_absolute() or p.as_posix()!=i.filename or ".." in p.parts or "\\" in i.filename or ":" in i.filename or i.is_dir() or stat.S_ISLNK(i.external_attr>>16) or i.flag_bits&1:fail("ORIGINAL_ARCHIVE_UNSAFE")
         manifest_raw=z.read("dataset_manifest.json")
         manifest=parse(manifest_raw)
-        if manifest.get("schema")!=SCHEMA:fail("ORIGINAL_SCHEMA")
-        desc=manifest["files"]
+        if not isinstance(manifest,dict) or manifest.get("schema") not in (SCHEMA,GENERIC_SCHEMA):fail("ORIGINAL_SCHEMA")
+        desc=manifest.get("files")
+        if not isinstance(desc,dict):fail("ORIGINAL_MANIFEST_DESCRIPTOR")
         if set(names)!=set(desc)|{"dataset_manifest.json"}:fail("ORIGINAL_MEMBER_SET")
         members={n:z.read(n) for n in desc}
-        for n,d in desc.items():
-            if len(members[n])!=d["bytes"] or sha(members[n])!=d["sha256"]:fail("ORIGINAL_MEMBER_HASH")
-        originals={d["upload"]:members[n] for n,d in desc.items() if n.startswith("original/")}
-        # Re-derive and compare exact member bytes, including the manifest.
-        # No ZIP rebuild or second decompression is needed for verification.
-        expected=_derive_members(originals)
-        observed={**members,"dataset_manifest.json":manifest_raw}
-        if expected!=observed:fail("ORIGINAL_REBUILD_MISMATCH")
+        generic=manifest["schema"]==GENERIC_SCHEMA
+        if generic:
+            expected_manifest=_generic_manifest(manifest.get("version"),desc,members)
+            if manifest!=expected_manifest:fail("ORIGINAL_REBUILD_MISMATCH")
+        else:
+            for n,d in desc.items():
+                if len(members[n])!=d["bytes"] or sha(members[n])!=d["sha256"]:fail("ORIGINAL_MEMBER_HASH")
+            originals={d["upload"]:members[n] for n,d in desc.items() if n.startswith("original/")}
+            expected=_derive_members(originals)
+            observed={**members,"dataset_manifest.json":manifest_raw}
+            if expected!=observed:fail("ORIGINAL_REBUILD_MISMATCH")
         records=[];seen=set();splits={}
         version=manifest["version"]
         for n,d in desc.items():
-            kind=ROLE[d["role"]]
+            kind=ROLE.get(d["role"],d["role"])
             if kind in {"sources","original_text"}:continue
-            split="eval" if kind=="evaluation" else "train"
+            split="holdout" if kind=="holdout" else ("eval" if kind=="evaluation" else "train")
             for index,(line,row) in enumerate(rows(members[n]),1):
                 case=row.get("id");prompt=row.get("instruction")
                 if not isinstance(case,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}",case) or case in seen or not isinstance(prompt,str) or not prompt.strip():fail("ORIGINAL_ID_OR_PROMPT")
@@ -111,6 +183,7 @@ def inspect(raw,expected_sha):
                 if p in splits and splits[p]!=split:fail("ORIGINAL_EXACT_SPLIT_LEAK")
                 splits[p]=split
                 r={"schema_version":SCHEMA_VERSION,"learning_asset_id":f"original-v{version}:{case}","dataset_version":version,"case_id":case,"source_sha256":sha(line),"verification_state":"candidate","split":split,"example_group_id":"prompt:"+p,"rights":{"classification":"internal_only","external_transmission":"unknown","local_learning":"unknown","public_git_export":"denied"},"kb_search_eligible":False,"provenance":{"origin":"owner_original_upload","archive_sha256":expected_sha,"member":n,"line":index,"kind":kind,"prompt_sha256":p}}
+                if generic:r["provenance"].update(source_id=d["source_id"],source_file_sha256=d["sha256"],lineage_sha256=d["lineage_sha256"])
                 assert_isolated_storage_allowed(r);records.append(r)
         validate_learning_bundle(records,expected_dataset_version=version)
         return manifest,records

@@ -185,14 +185,14 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str) -> tuple[dict, list[d
 
 
 def inspect_bundle(raw, expected_sha):
-    from learning_asset_original_intake import SCHEMA, inspect
+    from learning_asset_original_intake import SCHEMA, GENERIC_SCHEMA, inspect
     if len(raw) <= MAX_ORIGIN_BYTES and sha(raw) == expected_sha.lower():
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as z:
                 i=z.getinfo("dataset_manifest.json")
                 if i.file_size <= 1024*1024:
                     manifest=_json(z.read(i))
-                    if isinstance(manifest,dict) and manifest.get("schema")==SCHEMA:
+                    if isinstance(manifest,dict) and manifest.get("schema") in (SCHEMA,GENERIC_SCHEMA):
                         return inspect(raw,expected_sha.lower())
         except (zipfile.BadZipFile,KeyError):
             pass
@@ -280,12 +280,19 @@ def _validate_ledger(db, version, archive_sha, raw, manifest, records):
         fail("LEARNING_STORE_INDEX_MISMATCH")
 
 
-def _audit_all(db, on_verified=None):
+def _audit_all(db, on_verified=None, *, active_only=False):
+    """Full historical audit by default; active reads may skip owner-excluded archives."""
     if db.execute("PRAGMA user_version").fetchone()[0] != STORE_SCHEMA:
         fail("LEARNING_STORE_SCHEMA_UNSUPPORTED")
     if db.execute("PRAGMA integrity_check").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
         fail("LEARNING_STORE_INTEGRITY_FAILED")
-    for version, digest, raw in db.execute("SELECT version,archive_sha,archive FROM datasets ORDER BY version"):
+    sql="SELECT version,archive_sha,archive FROM datasets"
+    params=()
+    if active_only:
+        from learning_asset_original_intake import excluded_digests
+        params=tuple(sorted(excluded_digests()))
+        sql+=" WHERE archive_sha NOT IN ("+",".join("?" for _ in params)+")"
+    for version, digest, raw in db.execute(sql+" ORDER BY version",params):
         manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
             fail("LEARNING_STORE_VERSION_MISMATCH")
@@ -318,7 +325,10 @@ def _snapshot_candidate_groups(db):
     # Repeat isolation checks on the actual readback, not just on insertion.
     # Dedup only exact identities, scenario groups and normalized prompt hash;
     # semantic family evidence remains an independent verification requirement.
-    rows=db.execute("SELECT metadata FROM (SELECT a.* FROM assets a JOIN datasets d ON a.version=d.version WHERE d.archive_sha <> 'c96907f0b9c70110c7697e6be76b26b6680bb210977f1881826167aa76e10643') AS assets ORDER BY asset_id").fetchall()
+    from learning_asset_original_intake import excluded_digests
+    excluded=tuple(sorted(excluded_digests()))
+    sql="SELECT a.metadata FROM assets a JOIN datasets d ON a.version=d.version WHERE d.archive_sha NOT IN ("+",".join("?" for _ in excluded)+") ORDER BY a.asset_id"
+    rows=db.execute(sql,excluded).fetchall()
     records=[_json(r[0].encode()) for r in rows]
     splits={}
     for r in records:
@@ -381,16 +391,17 @@ def audit_dataset_gate(root, target_model):
     try:
         db.execute("BEGIN")
         receipts=[]
-        _audit_all(db, lambda manifest,records,digest: receipts.append(_candidate_registration_receipt(manifest,records,digest)))
+        _audit_all(db, lambda manifest,records,digest: receipts.append(_candidate_registration_receipt(manifest,records,digest)), active_only=True)
         group_audit=_snapshot_candidate_groups(db)
         candidates=[]; counts={}; unverified={"sft":0,"recovery":0}
         def exclude(code):counts[code]=counts.get(code,0)+1
-        for raw,split in db.execute("SELECT metadata,split FROM assets ORDER BY asset_id"):
-            record=_json(raw.encode())
-            from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
-            if record["provenance"]["archive_sha256"]==EXCLUDED_ARCHIVE_SHA:
+        from learning_asset_original_intake import excluded_digests
+        excluded=excluded_digests()
+        for raw,split,archive_sha in db.execute("SELECT a.metadata,a.split,d.archive_sha FROM assets a JOIN datasets d ON d.version=a.version ORDER BY a.asset_id"):
+            if archive_sha in excluded:
                 exclude("MASTER_SOURCE_EXCLUDED")
                 continue
+            record=_json(raw.encode())
             if split!="train":
                 exclude("EVALUATION_ISOLATED")
                 continue
@@ -413,6 +424,7 @@ def audit_dataset_gate(root, target_model):
             exclude("LEARNING_OWNER_RECEIPT_AND_INDEPENDENT_ACCEPTANCE_REQUIRED")
         body={"schema":"gace.kb.dataset-gate-audit.v1","target_model":target_model,
               "candidate_registration_receipts":receipts,
+              "audit_scope":"ACTIVE_ONLY_EXCLUDED_HISTORY_NOT_VERIFIED",
               "candidate_bindings_sha256":sha(_dump(candidates).encode()),
               "candidate_count":len(candidates),"excluded_counts":counts,
               **group_audit,
@@ -440,8 +452,12 @@ def register(root: Path, source: Path, expected_sha: str):
         fail("LEARNING_DATASET_SOURCE_UNSAFE")
     with source.open("rb") as handle:
         raw = handle.read(MAX_ORIGIN_BYTES + 1)
-    from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
-    if sha(raw)==EXCLUDED_ARCHIVE_SHA:fail("LEARNING_STORE_SOURCE_EXCLUDED")
+    return _register_raw(root,raw,expected_sha)
+
+
+def _register_raw(root,raw,expected_sha):
+    from learning_asset_original_intake import excluded_digests, SCHEMA, EXCLUDED_ARCHIVE_SHA
+    if sha(raw) in excluded_digests():fail("LEARNING_STORE_SOURCE_EXCLUDED")
     manifest, records = inspect_bundle(raw, expected_sha)
     version, digest = manifest["version"], sha(raw)
     db = _connect(root, True)
@@ -464,6 +480,10 @@ def register(root: Path, source: Path, expected_sha: str):
         else:
             for r in records:
                 case, group, split, origin, prompt = (r["case_id"],r["example_group_id"],r["split"],r["source_sha256"],r["provenance"]["prompt_sha256"])
+                # Existing pinned owner-approved originals keep their historical identity.
+                # New imports matching the excluded archive require lineage review.
+                if manifest.get("schema")!=SCHEMA and db.execute("SELECT 1 FROM assets a JOIN datasets d ON d.version=a.version WHERE d.archive_sha=? AND (a.case_id=? OR a.group_id=? OR a.origin_sha=? OR a.prompt_sha=?) LIMIT 1",(EXCLUDED_ARCHIVE_SHA,case,group,origin,prompt)).fetchone():
+                    fail("LEARNING_STORE_EXCLUDED_LINEAGE_REVIEW_REQUIRED")
                 if db.execute("SELECT 1 FROM assets WHERE (case_id=? AND (group_id<>? OR split<>?)) OR (group_id=? AND split<>?) OR (origin_sha=? AND (case_id<>? OR split<>? OR group_id<>?)) OR (prompt_sha=? AND split<>?) LIMIT 1", (case,group,split,group,split,origin,case,split,group,prompt,split)).fetchone():
                     fail("LEARNING_STORE_CROSS_VERSION_CONFLICT")
             db.execute("INSERT INTO datasets VALUES(?,?,?,?)", (version,digest,raw,_dump(manifest)))
@@ -488,16 +508,49 @@ def register(root: Path, source: Path, expected_sha: str):
     return _summary(manifest, records, digest, status)
 
 
+
+def register_original_manifest(root: Path, manifest_path: Path, expected_sha: str):
+    """Register new original JSONL data via an exact manifest; no source edit."""
+    from learning_asset_original_intake import GENERIC_SCHEMA, safe_jsonl_name, build_generic
+    parent=_real_dir(manifest_path.parent)
+    def read_regular(path,limit):
+        st=path.lstat()
+        if not stat.S_ISREG(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400 or st.st_size>limit:
+            fail("LEARNING_DATASET_SOURCE_UNSAFE")
+        with path.open("rb") as f:raw=f.read(limit+1)
+        if len(raw)>limit:fail("LEARNING_DATASET_SOURCE_UNSAFE")
+        return raw
+    raw=read_regular(parent/manifest_path.name,1024*1024)
+    if sha(raw)!=expected_sha:fail("ORIGINAL_MANIFEST_HASH")
+    spec=_json(raw)
+    if not isinstance(spec,dict) or set(spec)!={"schema","version","files"} or spec["schema"]!=GENERIC_SCHEMA or not isinstance(spec["files"],dict) or not 1<=len(spec["files"])<=31:
+        fail("ORIGINAL_MANIFEST_INVALID")
+    members={};total=0
+    for name in spec["files"]:
+        parts=safe_jsonl_name(name).parts
+        directory=parent
+        for part in parts[:-1]:
+            next_dir=_real_dir(directory/part)
+            if next_dir.parent!=directory:fail("LEARNING_DATASET_SOURCE_UNSAFE")
+            directory=next_dir
+        data=read_regular(directory/parts[-1],32*1024*1024)
+        total+=len(data)
+        if total>128*1024*1024:fail("ORIGINAL_ARCHIVE_LIMIT")
+        members[name]=data
+    archive=build_generic(spec["version"],spec["files"],members)
+    return _register_raw(root,archive,sha(archive))
+
+
 def _candidate_from_snapshot(db, asset_id, include_local_review_payload, archives, members):
-    row = db.execute("SELECT a.metadata,a.split,a.version FROM assets a JOIN datasets d ON d.version=a.version WHERE a.asset_id=?", (asset_id,)).fetchone()
+    row = db.execute("SELECT a.metadata,a.split,a.version,d.archive_sha FROM assets a JOIN datasets d ON d.version=a.version WHERE a.asset_id=?", (asset_id,)).fetchone()
     if row is None:
         fail("LEARNING_STORE_ASSET_NOT_FOUND")
     if row[1] != "train":
         fail("LEARNING_STORE_EVALUATION_ISOLATED")
-    record = json.loads(row[0])
-    from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
-    if record["provenance"]["archive_sha256"] == EXCLUDED_ARCHIVE_SHA:
+    from learning_asset_original_intake import excluded_digests
+    if row[3] in excluded_digests():
         fail("LEARNING_STORE_SOURCE_EXCLUDED")
+    record = json.loads(row[0])
     if not include_local_review_payload:
         return record
     prov = record["provenance"]
@@ -529,7 +582,7 @@ def get_candidate_batch(root: Path, asset_ids, *, include_local_review_payload=F
     db = _connect(root)
     try:
         db.execute("BEGIN")
-        _audit_all(db)
+        _audit_all(db, active_only=True)
         archives, members = {}, {}
         return [_candidate_from_snapshot(db, asset_id, include_local_review_payload, archives, members) for asset_id in ids]
     finally:
@@ -638,6 +691,9 @@ def main():
     intake = sub.add_parser("register")
     intake.add_argument("--archive", required=True, type=Path)
     intake.add_argument("--sha256", required=True)
+    manifest = sub.add_parser("register-manifest")
+    manifest.add_argument("--manifest",required=True,type=Path)
+    manifest.add_argument("--sha256",required=True)
     get = sub.add_parser("get")
     get.add_argument("--id", required=True)
     get.add_argument("--view", choices=("metadata", "training-input"), default="metadata")
@@ -648,6 +704,8 @@ def main():
     try:
         if args.action == "register":
             result = register(args.kb_root,args.archive,args.sha256)
+        elif args.action == "register-manifest":
+            result = register_original_manifest(args.kb_root,args.manifest,args.sha256)
         elif args.action == "get":
             result = (get_training_input(args.kb_root,args.id) if args.view == "training-input"
                       else get_candidate(args.kb_root,args.id))
