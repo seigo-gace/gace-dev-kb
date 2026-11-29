@@ -541,8 +541,9 @@ def register(root: Path, source: Path, expected_sha: str):
 
 
 def _register_raw(root,raw,expected_sha):
-    from learning_asset_original_intake import excluded_digests, SCHEMA, EXCLUDED_ARCHIVE_SHA
-    if sha(raw) in excluded_digests():fail("LEARNING_STORE_SOURCE_EXCLUDED")
+    from learning_asset_original_intake import excluded_digests, SCHEMA
+    excluded=excluded_digests()
+    if sha(raw) in excluded:fail("LEARNING_STORE_SOURCE_EXCLUDED")
     manifest, records = inspect_bundle(raw, expected_sha)
     version, digest = manifest["version"], sha(raw)
     db = _connect(root, True)
@@ -559,6 +560,8 @@ def _register_raw(root,raw,expected_sha):
         # for cross-version conflict/exclusion checks. For exact replay, reuse
         # the freshly inspected incoming archive only after byte equality.
         _audit_all(db, prevalidated=(version,digest,raw,manifest,records))
+        if excluded_digests()!=excluded:
+            fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
         previous = db.execute("SELECT archive_sha FROM datasets WHERE version=?", (version,)).fetchone()
         if previous:
             if previous[0] != digest:
@@ -574,7 +577,8 @@ def _register_raw(root,raw,expected_sha):
                 case, group, split, origin, prompt = (r["case_id"],r["example_group_id"],r["split"],r["source_sha256"],r["provenance"]["prompt_sha256"])
                 # Existing pinned owner-approved originals keep their historical identity.
                 # New imports matching the excluded archive require lineage review.
-                if manifest.get("schema")!=SCHEMA and db.execute("SELECT 1 FROM assets a JOIN datasets d ON d.version=a.version WHERE d.archive_sha=? AND (a.case_id=? OR a.group_id=? OR a.origin_sha=? OR a.prompt_sha=?) LIMIT 1",(EXCLUDED_ARCHIVE_SHA,case,group,origin,prompt)).fetchone():
+                excluded_sql=",".join("?" for _ in excluded)
+                if manifest.get("schema")!=SCHEMA and db.execute("SELECT 1 FROM assets a JOIN datasets d ON d.version=a.version WHERE d.archive_sha IN ("+excluded_sql+") AND (a.case_id=? OR a.group_id=? OR a.origin_sha=? OR a.prompt_sha=?) LIMIT 1",(*sorted(excluded),case,group,origin,prompt)).fetchone():
                     fail("LEARNING_STORE_EXCLUDED_LINEAGE_REVIEW_REQUIRED")
                 if db.execute("SELECT 1 FROM assets WHERE (case_id=? AND (group_id<>? OR split<>?)) OR (group_id=? AND split<>?) OR (origin_sha=? AND (case_id<>? OR split<>? OR group_id<>?)) OR (prompt_sha=? AND split<>?) LIMIT 1", (case,group,split,group,split,origin,case,split,group,prompt,split)).fetchone():
                     fail("LEARNING_STORE_CROSS_VERSION_CONFLICT")
@@ -814,12 +818,12 @@ def _check_review_evidence(value):
 
 def _project_original_review(stored, asset_id):
     """Candidate input, never a trusted right or independent acceptance."""
-    from learning_asset_original_intake import EXCLUDED_ARCHIVE_SHA
+    from learning_asset_original_intake import excluded_digests
     m,row=stored["metadata"],stored["local_review_only"]
     p=m["provenance"]
     if (m["learning_asset_id"]!=asset_id or m["case_id"]!=row.get("id")
         or m["split"]!="train" or m["verification_state"]!="candidate"
-        or p["origin"]!="owner_original_upload" or p["archive_sha256"]==EXCLUDED_ARCHIVE_SHA
+        or p["origin"]!="owner_original_upload" or p["archive_sha256"] in excluded_digests()
         or p["kind"] not in ("sft","recovery") or m["example_group_id"]!="prompt:"+p["prompt_sha256"]
         or not all(re.fullmatch("[a-f0-9]{64}",x) for x in (m["source_sha256"],p["archive_sha256"],p["prompt_sha256"]))):
         fail("LEARNING_ORIGINAL_REVIEW_METADATA_INVALID")

@@ -3,10 +3,11 @@
 Candidate storage only; source claims are not verified by registration.
 """
 import io, json, re, stat, zipfile, hashlib
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from learning_asset_contract import SCHEMA_VERSION, assert_isolated_storage_allowed, validate_learning_bundle, LearningAssetContractError, dev_label_fingerprints
 SCHEMA = "gace.kb.original-source-intake.v1"
 GENERIC_SCHEMA = "gace.kb.original-source-intake.v2"
+# Historical v1 manifest identity; do not change old archive bytes.
 EXCLUDED_ARCHIVE_SHA = "c96907f0b9c70110c7697e6be76b26b6680bb210977f1881826167aa76e10643"
 ROLE = {"training_sft":"sft", "training_recovery":"recovery", "training_preference":"preference_pairs", "evaluation":"evaluation", "sources":"sources", "original_text":"original_text"}
 EXPECTED = {
@@ -78,15 +79,26 @@ def build(originals):
             info=zipfile.ZipInfo(n,(2026,11,29,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,raw)
     return buf.getvalue()
 
-# Historical owner exclusion, not an allow-list of future data.
-EXCLUDED_PILOT_DIGESTS=frozenset({
-    "d7bd1f347d6f1a766e3589b4986c43a196a0b592245552878b0c87e294634f0e",
-    "14513d5ac15b3e4706cf18654748a4b30f132f11978f941a259307b8c2b04481",
-    "464f9d83c74c7924c21620ad592b082e712791cefa4edbfc2b16f957bc42361f",
-    "fa015dfddc380d0858967b7b97838dffbb82591cbaeca2696ef00fe263613fc5",
-})
+# Operational exclusion state is versioned with the existing KB source.
+# Missing or invalid state fails closed; the legacy constant is retained
+# solely to reproduce the historical manifest and selection binding.
+EXCLUSION_POLICY_PATH=Path(__file__).resolve().parents[1]/"config"/"learning-asset-exclusions.json"
 def excluded_digests():
-    return EXCLUDED_PILOT_DIGESTS | {EXCLUDED_ARCHIVE_SHA}
+    from learning_asset_store import _read_regular_bytes
+    try:
+        value=parse(_read_regular_bytes(EXCLUSION_POLICY_PATH,64*1024))
+    except (OSError,LearningAssetContractError) as exc:
+        raise LearningAssetContractError("ORIGINAL_EXCLUSION_POLICY_UNAVAILABLE") from exc
+    if (not isinstance(value,dict) or set(value)!={"schema","decision_ref","excluded_sha256"}
+        or value["schema"]!="gace.kb.learning-source-exclusions.v1"
+        or not isinstance(value["decision_ref"],str) or not value["decision_ref"].strip()
+        or not isinstance(value["excluded_sha256"],list)
+        or not 1<=len(value["excluded_sha256"])<=1024
+        or not all(isinstance(x,str) and re.fullmatch("[a-f0-9]{64}",x) for x in value["excluded_sha256"])
+        or len(set(value["excluded_sha256"]))!=len(value["excluded_sha256"])
+        or EXCLUDED_ARCHIVE_SHA not in value["excluded_sha256"]):
+        fail("ORIGINAL_EXCLUSION_POLICY_INVALID")
+    return frozenset(value["excluded_sha256"])
 
 def safe_jsonl_name(name):
     if not isinstance(name,str) or not name.endswith(".jsonl"):

@@ -23,7 +23,8 @@ class HistoricalIsolationTests(unittest.TestCase):
         store.register(self.root,p,store.sha(raw))
         self.dbpath=self.root/"data"/"learning"/"learning-assets.sqlite3"
         self.addCleanup(patch.stopall)
-        patch.object(intake,"EXCLUDED_ARCHIVE_SHA",self.old).start()
+        excluded=intake.excluded_digests()|{self.old}
+        patch.object(intake,"excluded_digests",return_value=excluded).start()
     def corrupt(self,version):
         with closing(sqlite3.connect(self.dbpath)) as db:
             db.execute("UPDATE datasets SET archive=? WHERE version=?",(b"broken",version))

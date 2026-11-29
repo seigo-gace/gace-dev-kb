@@ -50,7 +50,7 @@ class ManifestIntakeTests(unittest.TestCase):
         raw=bundle();p=self.root/"old.zip";p.write_bytes(raw)
         old=store.sha(raw);store.register(self.root,p,old)
         p,h=self.write(rows={"new.jsonl":("training_sft",[{"id":"case-1","instruction":"new words","context":"fixture"}])})
-        with patch.object(intake,"EXCLUDED_ARCHIVE_SHA",old):
+        with patch.object(intake,"excluded_digests",return_value=intake.excluded_digests()|{old}):
             with self.assertRaisesRegex(LearningAssetContractError,"EXCLUDED_LINEAGE_REVIEW_REQUIRED"):
                 store.register_original_manifest(self.root,p,h)
     def test_bad_path(self):
@@ -98,3 +98,32 @@ class ManifestIntakeTests(unittest.TestCase):
                            on_family_prompt=lambda *args:callbacks.append(args),
                            on_dev_fingerprints=lambda *args:callbacks.append(args))
         self.assertEqual(callbacks,[])
+
+    def test_exclusion_policy_drives_new_lineage_without_source_edit(self):
+        original=intake.excluded_digests()
+        additional="a"*64
+        policy=self.root/"exclusions.json"
+        data={"schema":"gace.kb.learning-source-exclusions.v1","decision_ref":"fixture",
+              "excluded_sha256":sorted(original|{additional})}
+        policy.write_text(json.dumps(data),encoding="utf-8")
+        with patch.object(intake,"EXCLUSION_POLICY_PATH",policy):
+            self.assertEqual(intake.excluded_digests(),original|{additional})
+            p,h=self.write(lineage=[additional])
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_EXCLUDED"):
+                store.register_original_manifest(self.root,p,h)
+            data["excluded_sha256"].remove(intake.EXCLUDED_ARCHIVE_SHA)
+            policy.write_text(json.dumps(data),encoding="utf-8")
+            with self.assertRaisesRegex(LearningAssetContractError,"EXCLUSION_POLICY_INVALID"):
+                intake.excluded_digests()
+            policy.unlink()
+            with self.assertRaisesRegex(LearningAssetContractError,"EXCLUSION_POLICY_UNAVAILABLE"):
+                intake.excluded_digests()
+
+    def test_configured_excluded_archive_repack_requires_review(self):
+        raw=bundle("0.3");path=self.root/"original.zip";path.write_bytes(raw)
+        old=store.sha(raw);store.register(self.root,path,old)
+        with patch.object(intake,"excluded_digests",return_value=intake.excluded_digests()|{old}):
+            repacked=bundle("0.4");path.write_bytes(repacked)
+            with self.assertRaisesRegex(LearningAssetContractError,"EXCLUDED_LINEAGE_REVIEW_REQUIRED"):
+                store.register(self.root,path,store.sha(repacked))
+            self.assertEqual(store.verify(self.root)["datasets"][0]["archive_sha256"],old)

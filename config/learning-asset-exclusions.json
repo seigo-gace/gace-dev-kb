@@ -1,0 +1,11 @@
+{
+  "schema": "gace.kb.learning-source-exclusions.v1",
+  "decision_ref": "https://github.com/seigo-gace/gace-dev-kb/issues/17#issuecomment-7250306732",
+  "excluded_sha256": [
+    "c96907f0b9c70110c7697e6be76b26b6680bb210977f1881826167aa76e10643",
+    "d7bd1f347d6f1a766e3589b4986c43a196a0b592245552878b0c87e294634f0e",
+    "14513d5ac15b3e4706cf18654748a4b30f132f11978f941a259307b8c2b04481",
+    "464f9d83c74c7924c21620ad592b082e712791cefa4edbfc2b16f957bc42361f",
+    "fa015dfddc380d0858967b7b97838dffbb82591cbaeca2696ef00fe263613fc5"
+  ]
+}
