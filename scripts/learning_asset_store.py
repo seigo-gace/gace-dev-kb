@@ -287,16 +287,20 @@ def _validate_ledger(db, version, archive_sha, raw, manifest, records):
         fail("LEARNING_STORE_INDEX_MISMATCH")
 
 
+def _check_store_structure(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] != STORE_SCHEMA:
+        fail("LEARNING_STORE_SCHEMA_UNSUPPORTED")
+    if db.execute("PRAGMA integrity_check").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        fail("LEARNING_STORE_INTEGRITY_FAILED")
+
+
 def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None):
     """Audit all selected archives; reuse only exact bytes validated in this call.
 
     prevalidated is the private register operation's incoming inspected bundle,
     not a persisted PASS, mtime cache or caller-provided authorization.
     """
-    if db.execute("PRAGMA user_version").fetchone()[0] != STORE_SCHEMA:
-        fail("LEARNING_STORE_SCHEMA_UNSUPPORTED")
-    if db.execute("PRAGMA integrity_check").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
-        fail("LEARNING_STORE_INTEGRITY_FAILED")
+    _check_store_structure(db)
     sql="SELECT version,archive_sha,archive FROM datasets"
     params=()
     if active_only:
@@ -802,6 +806,129 @@ def review_candidate_families(root: Path, asset_ids):
     return review(root,asset_ids)
 
 
+def audit_excluded_history(root: Path):
+    """Inspect excluded archives independently; never return original content.
+
+    Whole-database structural damage is still fatal. A damaged excluded
+    archive is reported as quarantined, not as a successful full verification.
+    """
+    from learning_asset_original_intake import excluded_digests
+    db = _connect(root)
+    try:
+        db.execute("BEGIN")
+        _check_store_structure(db)
+        excluded=tuple(sorted(excluded_digests()))
+        reports=[]
+        for version,digest,raw in db.execute(
+                "SELECT version,archive_sha,archive FROM datasets WHERE archive_sha IN ("+
+                ",".join("?" for _ in excluded)+") ORDER BY version",excluded):
+            body={"dataset_version":version,"expected_sha256":digest,
+                  "actual_sha256":sha(raw),"records":db.execute(
+                  "SELECT COUNT(*) FROM assets WHERE version=?",(version,)).fetchone()[0]}
+            try:
+                manifest,records=inspect_bundle(raw,digest)
+                if manifest["version"]!=version:
+                    fail("LEARNING_STORE_VERSION_MISMATCH")
+                _validate_ledger(db,version,digest,raw,manifest,records)
+            except LearningAssetContractError as exc:
+                body.update(status="QUARANTINED_DAMAGED",error=str(exc))
+            else:
+                body.update(status="VERIFIED_EXCLUDED")
+            reports.append(body)
+        return {"status":"DAMAGED_HISTORY" if any(r["status"]=="QUARANTINED_DAMAGED" for r in reports) else "PASS",
+                "datasets":reports,"execution_authorized":False}
+    finally:
+        db.close()
+
+
+def _backup_for_history_repair(root,backup_path,version,digest,damaged,manifest,records):
+    """Create an exclusive, independently checked SQLite backup of the live state.
+
+    The caller holds BEGIN IMMEDIATE on the writer, preventing a different
+    writer from changing the state between backup and repair.
+    """
+    live=_db_path(root,False)
+    parent=_real_dir(backup_path.parent)
+    # Keep the repair backup inside the existing learning data boundary.
+    # No overwrite, symlinks, or new runtime store.
+    if parent!=live.parent or not backup_path.name.endswith(".sqlite3") or backup_path.name==live.name:
+        fail("LEARNING_HISTORY_BACKUP_PATH_INVALID")
+    backup=parent/backup_path.name
+    flags=os.O_CREAT|os.O_EXCL|os.O_WRONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_BINARY",0)
+    fd=os.open(backup,flags,0o600)
+    os.close(fd)
+    reader=_connect(root)
+    destination=None
+    try:
+        destination=sqlite3.connect(backup)
+        reader.backup(destination)
+        _check_store_structure(destination)
+        _validate_ledger(destination,version,digest,damaged,manifest,records)
+    finally:
+        if destination is not None:
+            destination.close()
+        reader.close()
+    with backup.open("rb") as f:
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+
+def restore_excluded_archive(root: Path, source: Path, expected_sha: str, backup_path: Path):
+    """Restore only the exact excluded original archive, preserving quarantine.
+
+    A caller must use the existing local operator boundary and provide the
+    original file plus a new backup filename. This cannot repair arbitrary
+    metadata or database damage, admit candidates, or modify active archives.
+    """
+    from learning_asset_original_intake import excluded_digests
+    if expected_sha not in excluded_digests():
+        fail("LEARNING_HISTORY_RESTORE_NOT_EXCLUDED")
+    raw=_read_regular_bytes(source,MAX_ORIGIN_BYTES)
+    if sha(raw)!=expected_sha:
+        fail("LEARNING_HISTORY_RESTORE_ORIGINAL_HASH_MISMATCH")
+    manifest,records=inspect_bundle(raw,expected_sha)
+    version=manifest["version"]
+    _db_path(root,False)
+    db=_connect(root,True)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        # Do not mask structure damage or damage to active archives.
+        _audit_all(db,active_only=True)
+        row=db.execute("SELECT archive_sha,archive FROM datasets WHERE version=?",(version,)).fetchone()
+        if row is None or row[0]!=expected_sha:
+            fail("LEARNING_HISTORY_RESTORE_TARGET_MISMATCH")
+        damaged=row[1]
+        # Bind the preserved metadata/index to the verified original before
+        # any repair; only the archive BLOB may differ.
+        _validate_ledger(db,version,expected_sha,damaged,manifest,records)
+        if damaged==raw:
+            db.execute("COMMIT")
+            return {"status":"ALREADY_HEALTHY","dataset_version":version,"archive_sha256":expected_sha,"excluded":True}
+        damaged_sha=sha(damaged)
+        backup_sha=_backup_for_history_repair(root,backup_path,version,expected_sha,damaged,manifest,records)
+        changed=db.execute("UPDATE datasets SET archive=? WHERE version=? AND archive_sha=? AND archive=?",
+                           (raw,version,expected_sha,damaged))
+        if changed.rowcount!=1:
+            fail("LEARNING_HISTORY_RESTORE_TARGET_CHANGED")
+        _validate_ledger(db,version,expected_sha,raw,manifest,records)
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    finally:
+        db.close()
+    check=_connect(root)
+    try:
+        check.execute("BEGIN")
+        _check_store_structure(check)
+        _validate_ledger(check,version,expected_sha,raw,manifest,records)
+    finally:
+        check.close()
+    return {"status":"RESTORED_EXCLUDED","dataset_version":version,"archive_sha256":expected_sha,
+            "damaged_sha256":damaged_sha,"backup_sha256":backup_sha,"excluded":True,
+            "records":len(records),"execution_authorized":False}
+
+
 def verify(root: Path):
     db = _connect(root)
     try:
@@ -827,6 +954,11 @@ def main():
     get.add_argument("--id", required=True)
     get.add_argument("--view", choices=("metadata", "training-input"), default="metadata")
     sub.add_parser("verify")
+    sub.add_parser("audit-excluded-history")
+    restore = sub.add_parser("restore-excluded-archive")
+    restore.add_argument("--archive", required=True, type=Path)
+    restore.add_argument("--sha256", required=True)
+    restore.add_argument("--backup", required=True, type=Path)
     sub.add_parser("list-reusable-case-evidence")
     family = sub.add_parser("review-candidate-families")
     family.add_argument("--id", action="append", required=True)
@@ -841,6 +973,10 @@ def main():
         elif args.action == "get":
             result = (get_training_input(args.kb_root,args.id) if args.view == "training-input"
                       else get_candidate(args.kb_root,args.id))
+        elif args.action == "audit-excluded-history":
+            result = audit_excluded_history(args.kb_root)
+        elif args.action == "restore-excluded-archive":
+            result = restore_excluded_archive(args.kb_root,args.archive,args.sha256,args.backup)
         elif args.action == "list-reusable-case-evidence":
             result=read_reusable_case_evidence(args.kb_root)
         elif args.action == "review-candidate-families":

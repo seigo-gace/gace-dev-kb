@@ -57,3 +57,63 @@ class HistoricalIsolationTests(unittest.TestCase):
             db.commit()
         with self.assertRaisesRegex(LearningAssetContractError,"INTEGRITY_FAILED"):
             store.get_candidate_batch(self.root,["debugai-v0.4:case-1"])
+
+    def test_history_diagnosis_and_exact_restore_preserve_exclusion(self):
+        self.corrupt("0.3")
+        expected=store.get_candidate(self.root,"debugai-v0.4:case-1")
+        audit=store.audit_excluded_history(self.root)
+        self.assertEqual(audit["status"],"DAMAGED_HISTORY")
+        self.assertEqual(audit["datasets"][0]["status"],"QUARANTINED_DAMAGED")
+        self.assertEqual(audit["datasets"][0]["actual_sha256"],store.sha(b"broken"))
+        backup=self.dbpath.parent/"repair-backup.sqlite3"
+        result=store.restore_excluded_archive(self.root,self.root/"old.zip",self.old,backup)
+        self.assertEqual(result["status"],"RESTORED_EXCLUDED")
+        self.assertTrue(result["excluded"])
+        self.assertFalse(result["execution_authorized"])
+        self.assertEqual(store.sha(backup.read_bytes()),result["backup_sha256"])
+        with closing(sqlite3.connect(backup)) as db:
+            self.assertEqual(db.execute("SELECT archive FROM datasets WHERE version='0.3'").fetchone()[0],b"broken")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM assets").fetchone()[0],8)
+        self.assertEqual(store.audit_excluded_history(self.root)["status"],"PASS")
+        self.assertEqual(store.verify(self.root)["status"],"PASS")
+        self.assertEqual(store.get_candidate(self.root,"debugai-v0.4:case-1"),expected)
+        with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_EXCLUDED"):
+            store.get_candidate(self.root,"debugai-v0.3:case-1")
+        self.assertEqual(store.restore_excluded_archive(self.root,self.root/"old.zip",self.old,backup)["status"],"ALREADY_HEALTHY")
+
+    def test_restore_refuses_wrong_original_active_and_existing_backup(self):
+        self.corrupt("0.3")
+        backup=self.dbpath.parent/"repair-backup.sqlite3"
+        before=store.sha(self.dbpath.read_bytes())
+        with self.assertRaisesRegex(LearningAssetContractError,"ORIGINAL_HASH_MISMATCH"):
+            store.restore_excluded_archive(self.root,self.root/"active.zip",self.old,backup)
+        active=store.sha((self.root/"active.zip").read_bytes())
+        with self.assertRaisesRegex(LearningAssetContractError,"NOT_EXCLUDED"):
+            store.restore_excluded_archive(self.root,self.root/"active.zip",active,backup)
+        self.assertFalse(backup.exists())
+        backup.write_bytes(b"existing backup")
+        with self.assertRaises(FileExistsError):
+            store.restore_excluded_archive(self.root,self.root/"old.zip",self.old,backup)
+        self.assertEqual(backup.read_bytes(),b"existing backup")
+        self.assertEqual(store.sha(self.dbpath.read_bytes()),before)
+
+    def test_restore_refuses_metadata_or_active_damage(self):
+        self.corrupt("0.3")
+        backup=self.dbpath.parent/"repair-backup.sqlite3"
+        with closing(sqlite3.connect(self.dbpath)) as db:
+            db.execute("UPDATE assets SET origin_sha='bad' WHERE version='0.3'")
+            db.commit()
+        with self.assertRaisesRegex(LearningAssetContractError,"INDEX_MISMATCH"):
+            store.restore_excluded_archive(self.root,self.root/"old.zip",self.old,backup)
+        self.assertFalse(backup.exists())
+        self.corrupt("0.4")
+        with self.assertRaisesRegex(LearningAssetContractError,"ARCHIVE_SHA"):
+            store.restore_excluded_archive(self.root,self.root/"old.zip",self.old,backup)
+        self.assertFalse(backup.exists())
+
+    def test_history_structural_damage_is_fatal(self):
+        with closing(sqlite3.connect(self.dbpath)) as db:
+            db.execute("UPDATE assets SET version='missing' WHERE version='0.3'")
+            db.commit()
+        with self.assertRaisesRegex(LearningAssetContractError,"INTEGRITY_FAILED"):
+            store.audit_excluded_history(self.root)
