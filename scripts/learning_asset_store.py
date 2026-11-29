@@ -364,11 +364,17 @@ def stable_asset_identity(record):
     return sha(_dump(body).encode())
 
 
-def _snapshot_candidate_groups(records):
-    # Consume only metadata verified against the archive and SQLite ledger
-    # within the same read transaction. No second corpus query or JSON parse.
+def _snapshot_candidate_groups(db, *, verified_records=None):
+    # Existing direct readback path remains available for explicit isolation
+    # diagnostics. Admission passes metadata verified in the same transaction.
+    if verified_records is None:
+        from learning_asset_original_intake import excluded_digests
+        excluded=tuple(sorted(excluded_digests()))
+        sql="SELECT a.metadata FROM assets a JOIN datasets d ON a.version=d.version WHERE d.archive_sha NOT IN ("+",".join("?" for _ in excluded)+") ORDER BY a.asset_id"
+        records=[_json(row[0].encode()) for row in db.execute(sql,excluded)]
+    else:
+        records=sorted(verified_records,key=lambda r:r["learning_asset_id"])
     # Exact dedup is not independent semantic verification.
-    records=sorted(records,key=lambda r:r["learning_asset_id"])
     splits={}
     for r in records:
         keys=(("case",r["case_id"]),("scenario",r["example_group_id"]),
@@ -438,7 +444,7 @@ def audit_dataset_gate(root, target_model):
         _audit_all(db,collect,active_only=True)
         if tuple(sorted(excluded_digests()))!=excluded:
             fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
-        group_audit=_snapshot_candidate_groups(records)
+        group_audit=_snapshot_candidate_groups(db,verified_records=records)
         candidates=[]; counts={}; unverified={"sft":0,"recovery":0}
         def exclude(code):counts[code]=counts.get(code,0)+1
         excluded_count=db.execute("SELECT COUNT(*) FROM assets a JOIN datasets d ON d.version=a.version WHERE d.archive_sha IN ("+",".join("?" for _ in excluded)+")",excluded).fetchone()[0]
