@@ -272,21 +272,35 @@ def _dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _ledger_rows(db, version):
-    return [json.loads(r[0]) for r in db.execute("SELECT metadata FROM assets WHERE version=? ORDER BY asset_id", (version,))]
-
-
 def _sorted(records):
     return sorted(records, key=lambda r: r["learning_asset_id"])
 
 
-def _validate_ledger(db, version, archive_sha, raw, manifest, records):
-    actual = db.execute("SELECT archive_sha,archive,manifest FROM datasets WHERE version=?", (version,)).fetchone()
-    if actual != (archive_sha, raw, _dump(manifest)) or _ledger_rows(db, version) != _sorted(records):
+def _validate_ledger(db, version, archive_sha, raw, manifest, records, snapshot_row=None):
+    # The audit already read the exact archive/manifest in this transaction.
+    # Independent registration/repair readback still queries the stored bytes.
+    actual = snapshot_row if snapshot_row is not None else db.execute(
+        "SELECT archive_sha,archive,manifest FROM datasets WHERE version=?", (version,)).fetchone()
+    if actual != (archive_sha, raw, _dump(manifest)):
         fail("LEARNING_STORE_READBACK_MISMATCH")
-    columns = db.execute("SELECT asset_id,case_id,group_id,split,origin_sha,prompt_sha FROM assets WHERE version=? ORDER BY asset_id", (version,)).fetchall()
-    expected = [(r["learning_asset_id"],r["case_id"],r["example_group_id"],r["split"],r["source_sha256"],r["provenance"]["prompt_sha256"]) for r in _sorted(records)]
-    if columns != expected:
+    expected=_sorted(records)
+    rows=db.execute("SELECT asset_id,case_id,group_id,split,origin_sha,prompt_sha,metadata FROM assets WHERE version=? ORDER BY asset_id",(version,))
+    count=0;index_mismatch=False
+    for row in rows:
+        if count>=len(expected):
+            fail("LEARNING_STORE_READBACK_MISMATCH")
+        r=expected[count];count+=1
+        try:
+            metadata=json.loads(row[6])
+        except (TypeError,ValueError) as exc:
+            raise LearningAssetContractError("LEARNING_STORE_READBACK_MISMATCH") from exc
+        if metadata!=r:
+            fail("LEARNING_STORE_READBACK_MISMATCH")
+        columns=(r["learning_asset_id"],r["case_id"],r["example_group_id"],r["split"],r["source_sha256"],r["provenance"]["prompt_sha256"])
+        index_mismatch |= row[:6]!=columns
+    if count!=len(expected):
+        fail("LEARNING_STORE_READBACK_MISMATCH")
+    if index_mismatch:
         fail("LEARNING_STORE_INDEX_MISMATCH")
 
 
@@ -304,13 +318,13 @@ def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on
     not a persisted PASS, mtime cache or caller-provided authorization.
     """
     _check_store_structure(db)
-    sql="SELECT version,archive_sha,archive FROM datasets"
+    sql="SELECT version,archive_sha,archive,manifest FROM datasets"
     params=()
     if active_only:
         from learning_asset_original_intake import excluded_digests
         params=tuple(sorted(excluded_digests()))
         sql+=" WHERE archive_sha NOT IN ("+",".join("?" for _ in params)+")"
-    for version, digest, raw in db.execute(sql+" ORDER BY version",params):
+    for version, digest, raw, stored_manifest in db.execute(sql+" ORDER BY version",params):
         if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None and on_family_prompt is None:
             manifest, records = prevalidated[3:]
         elif on_train_row is not None or on_family_prompt is not None:
@@ -322,7 +336,7 @@ def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on
             manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
             fail("LEARNING_STORE_VERSION_MISMATCH")
-        _validate_ledger(db, version, digest, raw, manifest, records)
+        _validate_ledger(db, version, digest, raw, manifest, records,(digest,raw,stored_manifest))
         if on_verified is not None:
             on_verified(manifest, records, digest)
 
@@ -549,7 +563,11 @@ def _register_raw(root,raw,expected_sha):
             _validate_ledger(db, version, digest, raw, manifest, records)
             status = "ALREADY_REGISTERED"
         else:
-            for r in records:
+            # Existing bundle validation already checks intra-bundle identity
+            # and split isolation. Cross-version queries are meaningful only
+            # when historical asset rows actually exist.
+            historical=db.execute("SELECT 1 FROM assets LIMIT 1").fetchone() is not None
+            for r in records if historical else ():
                 case, group, split, origin, prompt = (r["case_id"],r["example_group_id"],r["split"],r["source_sha256"],r["provenance"]["prompt_sha256"])
                 # Existing pinned owner-approved originals keep their historical identity.
                 # New imports matching the excluded archive require lineage review.
@@ -608,16 +626,21 @@ def register_original_manifest(root: Path, manifest_path: Path, expected_sha: st
     return _register_raw(root,archive,sha(archive))
 
 
-def _candidate_from_snapshot(db, asset_id, include_local_review_payload, verified_lines):
-    row = db.execute("SELECT a.metadata,a.split,a.version,d.archive_sha FROM assets a JOIN datasets d ON d.version=a.version WHERE a.asset_id=?", (asset_id,)).fetchone()
-    if row is None:
-        fail("LEARNING_STORE_ASSET_NOT_FOUND")
-    if row[1] != "train":
+def _candidate_from_snapshot(db, asset_id, include_local_review_payload, verified_lines, verified_records):
+    record=verified_records.get(asset_id)
+    if record is None:
+        # Only missing/excluded IDs require a lookup. Never read their payload.
+        row=db.execute("SELECT a.split,d.archive_sha FROM assets a JOIN datasets d ON d.version=a.version WHERE a.asset_id=?",(asset_id,)).fetchone()
+        if row is None:
+            fail("LEARNING_STORE_ASSET_NOT_FOUND")
+        if row[0]!="train":
+            fail("LEARNING_STORE_EVALUATION_ISOLATED")
+        from learning_asset_original_intake import excluded_digests
+        if row[1] in excluded_digests():
+            fail("LEARNING_STORE_SOURCE_EXCLUDED")
+        fail("LEARNING_STORE_READBACK_MISMATCH")
+    if record["split"]!="train":
         fail("LEARNING_STORE_EVALUATION_ISOLATED")
-    from learning_asset_original_intake import excluded_digests
-    if row[3] in excluded_digests():
-        fail("LEARNING_STORE_SOURCE_EXCLUDED")
-    record = json.loads(row[0])
     if not include_local_review_payload:
         return record
     line = verified_lines.get(asset_id)
@@ -642,14 +665,19 @@ def get_candidate_batch(root: Path, asset_ids, *, include_local_review_payload=F
         db.execute("BEGIN")
         requested = set(ids)
         verified_lines = {}
+        verified_records = {}
         def capture(record, line):
             if record["learning_asset_id"] in requested:
                 verified_lines[record["learning_asset_id"]] = line
+        def collect(manifest,records,digest):
+            for record in records:
+                if record["learning_asset_id"] in requested:
+                    verified_records[record["learning_asset_id"]]=record
         if include_local_review_payload:
-            _audit_all(db, active_only=True, on_train_row=capture)
+            _audit_all(db, collect, active_only=True, on_train_row=capture)
         else:
-            _audit_all(db, active_only=True)
-        return [_candidate_from_snapshot(db, asset_id, include_local_review_payload, verified_lines) for asset_id in ids]
+            _audit_all(db, collect, active_only=True)
+        return [_candidate_from_snapshot(db, asset_id, include_local_review_payload, verified_lines, verified_records) for asset_id in ids]
     finally:
         db.close()
 

@@ -148,3 +148,17 @@ class EfficiencyTests(unittest.TestCase):
         self.assertEqual(len(rows),2)
         self.assertEqual(reads.count("original/1/training_sft.jsonl"),1)
         self.assertEqual(reads.count("original/3/training_recovery.jsonl"),1)
+
+    def test_empty_store_skips_cross_version_queries_but_nonempty_keeps_them(self):
+        raw=bundle()
+        original=store._connect
+        trace=[]
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);db.set_trace_callback(trace.append);return db
+        with patch.object(store,"_connect",side_effect=connect):
+            self.put(raw)
+        self.assertFalse(any("case_id=" in q and "group_id<>" in q for q in trace))
+        trace.clear()
+        with patch.object(store,"_connect",side_effect=connect):
+            self.put(bundle("0.4"))
+        self.assertTrue(any("case_id=" in q and "group_id<>" in q for q in trace))

@@ -55,6 +55,18 @@ class CandidateBatchTests(unittest.TestCase):
         for name in store.MEMBERS:
             self.assertEqual(reads.count(name),1,name)
 
+    def test_batch_uses_validated_metadata_without_per_asset_sql_or_archive_reread(self):
+        original=store._connect
+        trace=[]
+        def connect(*args,**kwargs):
+            db=original(*args,**kwargs);db.set_trace_callback(trace.append);return db
+        with patch.object(store,"_connect",side_effect=connect):
+            rows=store.get_candidate_batch(self.root,self.ids,include_local_review_payload=True)
+        self.assertEqual(len(rows),2)
+        self.assertFalse(any("WHERE a.asset_id=" in q for q in trace))
+        self.assertFalse(any("SELECT archive_sha,archive,manifest FROM datasets WHERE version=" in q for q in trace))
+        self.assertEqual(sum("SELECT asset_id,case_id,group_id,split,origin_sha,prompt_sha,metadata FROM assets" in q for q in trace),1)
+
     def test_tamper_rejected_before_return(self):
         path=self.root/"data"/"learning"/"learning-assets.sqlite3"
         with closing(sqlite3.connect(path)) as db:
