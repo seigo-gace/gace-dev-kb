@@ -42,6 +42,19 @@ class CandidateBatchTests(unittest.TestCase):
                     store.get_candidate_batch(self.root,ids,include_local_review_payload=True)
         self.assertEqual(len(store.get_candidate_batch(self.root,self.ids)),2)
 
+    def test_payload_read_reuses_validated_member_bytes(self):
+        import zipfile
+        original=zipfile.ZipFile.read
+        reads=[]
+        def observed(archive,name,*args,**kwargs):
+            reads.append(name.filename if isinstance(name,zipfile.ZipInfo) else name)
+            return original(archive,name,*args,**kwargs)
+        with patch.object(zipfile.ZipFile,"read",observed):
+            rows=store.get_candidate_batch(self.root,self.ids,include_local_review_payload=True)
+        self.assertEqual([r["metadata"]["learning_asset_id"] for r in rows],self.ids)
+        for name in store.MEMBERS:
+            self.assertEqual(reads.count(name),1,name)
+
     def test_tamper_rejected_before_return(self):
         path=self.root/"data"/"learning"/"learning-assets.sqlite3"
         with closing(sqlite3.connect(path)) as db:

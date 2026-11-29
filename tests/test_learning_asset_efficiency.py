@@ -116,3 +116,35 @@ class EfficiencyTests(unittest.TestCase):
         with patch.object(store.os,"fdopen",side_effect=GrowDuringRead):
             with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_CHANGED"):
                 store._read_regular_bytes(path,32*1024*1024)
+
+    def test_original_projection_blocks_text_labels_and_literal_targets(self):
+        self.original()
+        asset="original-v2026.11.29.1:orig-1"
+        base=store.get_candidate(self.root,asset,include_local_review_payload=True)
+        for context in ('fixture\nExpected answer: hidden payload',
+                        'fixture；正解：非公開の答え',
+                        '{"ground_truth": "hidden payload"}'):
+            row={**base["local_review_only"],"context":context}
+            with self.assertRaisesRegex(LearningAssetContractError,"FREE_TEXT_LABEL"):
+                store._project_original_review({**base,"local_review_only":row},asset)
+        target="Keep the immutable verification receipt before the change."
+        row={**base["local_review_only"],"expected_decision":target,
+             "context":"Observation: "+target.upper()}
+        with self.assertRaisesRegex(LearningAssetContractError,"COPIED_TARGET"):
+            store._project_original_review({**base,"local_review_only":row},asset)
+        row={**base["local_review_only"],"context":"Explain what an expected answer is without providing it."}
+        self.assertEqual(store._project_original_review({**base,"local_review_only":row},asset)["review_input"]["context"],row["context"])
+
+    def test_original_member_read_once_in_payload_batch(self):
+        import zipfile
+        self.original()
+        original=zipfile.ZipFile.read
+        reads=[]
+        def observed(archive,name,*args,**kwargs):
+            reads.append(name.filename if isinstance(name,zipfile.ZipInfo) else name)
+            return original(archive,name,*args,**kwargs)
+        with patch.object(zipfile.ZipFile,"read",observed):
+            rows=store.get_original_review_batch(self.root,["original-v2026.11.29.1:orig-1","original-v2026.11.29.1:orig-3"])
+        self.assertEqual(len(rows),2)
+        self.assertEqual(reads.count("original/1/training_sft.jsonl"),1)
+        self.assertEqual(reads.count("original/3/training_recovery.jsonl"),1)

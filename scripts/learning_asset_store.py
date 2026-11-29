@@ -94,7 +94,7 @@ def _prompt(value: Any) -> str:
     return " ".join(value.casefold().split())
 
 
-def _inspect_audited_bundle(raw: bytes, expected_sha: str) -> tuple[dict, list[dict]]:
+def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None) -> tuple[dict, list[dict]]:
     """Verify exact archive and manifest; derive metadata, never expose labels."""
     if not raw or len(raw) > MAX_ORIGIN_BYTES or sha(raw) != expected_sha.lower():
         fail("LEARNING_DATASET_ARCHIVE_SHA_OR_SIZE_INVALID")
@@ -174,6 +174,8 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str) -> tuple[dict, list[d
             }
             assert_isolated_storage_allowed(record)
             records.append(record)
+            if on_train_row is not None and split == "train":
+                on_train_row(record, line)
     if (len(train_groups) != counts.get("unique_training_scenarios") or not pref_groups <= train_groups
         or [row for _, row in _jsonl(content[PROMPTS])] != eval_prompts):
         fail("LEARNING_DATASET_SPLIT_OR_PROMPT_MANIFEST_MISMATCH")
@@ -184,7 +186,7 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str) -> tuple[dict, list[d
     return manifest, records
 
 
-def inspect_bundle(raw, expected_sha):
+def inspect_bundle(raw, expected_sha, *, on_train_row=None):
     from learning_asset_original_intake import SCHEMA, GENERIC_SCHEMA, inspect
     if len(raw) <= MAX_ORIGIN_BYTES and sha(raw) == expected_sha.lower():
         try:
@@ -193,10 +195,10 @@ def inspect_bundle(raw, expected_sha):
                 if i.file_size <= 1024*1024:
                     manifest=_json(z.read(i))
                     if isinstance(manifest,dict) and manifest.get("schema") in (SCHEMA,GENERIC_SCHEMA):
-                        return inspect(raw,expected_sha.lower())
+                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row)
         except (zipfile.BadZipFile,KeyError):
             pass
-    return _inspect_audited_bundle(raw,expected_sha)
+    return _inspect_audited_bundle(raw,expected_sha,on_train_row=on_train_row)
 
 
 def _real_dir(path: Path) -> Path:
@@ -285,7 +287,7 @@ def _validate_ledger(db, version, archive_sha, raw, manifest, records):
         fail("LEARNING_STORE_INDEX_MISMATCH")
 
 
-def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None):
+def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None):
     """Audit all selected archives; reuse only exact bytes validated in this call.
 
     prevalidated is the private register operation's incoming inspected bundle,
@@ -302,8 +304,12 @@ def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None):
         params=tuple(sorted(excluded_digests()))
         sql+=" WHERE archive_sha NOT IN ("+",".join("?" for _ in params)+")"
     for version, digest, raw in db.execute(sql+" ORDER BY version",params):
-        if prevalidated is not None and (version, digest, raw) == prevalidated[:3]:
+        if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None:
             manifest, records = prevalidated[3:]
+        elif on_train_row is not None:
+            # Only training rows are available to this in-process callback.
+            # No result leaves the snapshot until archive and ledger checks pass.
+            manifest, records = inspect_bundle(raw, digest, on_train_row=on_train_row)
         else:
             manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
@@ -594,7 +600,7 @@ def register_original_manifest(root: Path, manifest_path: Path, expected_sha: st
     return _register_raw(root,archive,sha(archive))
 
 
-def _candidate_from_snapshot(db, asset_id, include_local_review_payload, archives, members):
+def _candidate_from_snapshot(db, asset_id, include_local_review_payload, verified_lines):
     row = db.execute("SELECT a.metadata,a.split,a.version,d.archive_sha FROM assets a JOIN datasets d ON d.version=a.version WHERE a.asset_id=?", (asset_id,)).fetchone()
     if row is None:
         fail("LEARNING_STORE_ASSET_NOT_FOUND")
@@ -606,17 +612,8 @@ def _candidate_from_snapshot(db, asset_id, include_local_review_payload, archive
     record = json.loads(row[0])
     if not include_local_review_payload:
         return record
-    prov = record["provenance"]
-    version = row[2]
-    key = (version, prov["member"])
-    if key not in members:
-        if version not in archives:
-            raw, = db.execute("SELECT archive FROM datasets WHERE version=?", (version,)).fetchone()
-            archives[version] = raw
-        with zipfile.ZipFile(io.BytesIO(archives[version])) as archive:
-            members[key] = archive.read(prov["member"]).splitlines(keepends=True)
-    line = members[key][prov["line"]-1]
-    if sha(line) != record["source_sha256"]:
+    line = verified_lines.get(asset_id)
+    if line is None or sha(line) != record["source_sha256"]:
         fail("LEARNING_STORE_ORIGIN_READBACK_MISMATCH")
     return {"metadata": record, "local_review_only": _json(line)}
 
@@ -635,9 +632,16 @@ def get_candidate_batch(root: Path, asset_ids, *, include_local_review_payload=F
     db = _connect(root)
     try:
         db.execute("BEGIN")
-        _audit_all(db, active_only=True)
-        archives, members = {}, {}
-        return [_candidate_from_snapshot(db, asset_id, include_local_review_payload, archives, members) for asset_id in ids]
+        requested = set(ids)
+        verified_lines = {}
+        def capture(record, line):
+            if record["learning_asset_id"] in requested:
+                verified_lines[record["learning_asset_id"]] = line
+        if include_local_review_payload:
+            _audit_all(db, active_only=True, on_train_row=capture)
+        else:
+            _audit_all(db, active_only=True)
+        return [_candidate_from_snapshot(db, asset_id, include_local_review_payload, verified_lines) for asset_id in ids]
     finally:
         db.close()
 
@@ -671,11 +675,64 @@ def get_training_input(root: Path, asset_id: str):
             or item["kind"] != "synthetic_fixture" or not isinstance(item["observation"], str)
             or not item["observation"].strip()):
             fail("LEARNING_STORE_TRAINING_OBSERVATION_INVALID")
-    return {k: row[k] for k in fields}
+    result = {k: row[k] for k in fields}
+    _check_review_text(result, row)
+    return result
 
 
 
 _REVIEW_LABEL_KEYS = frozenset({"expected_decision","expected_recovery","action_plan","preferred_action","dispreferred_action","correction","verification","completion_criteria","teacher_output","target","answer","messages","assistant","chosen","rejected","ground_truth"})
+
+# Explicit label markers and literal copied targets are conservative review
+# holds, not a semantic or independent quality verdict.
+_REVIEW_TEXT_MARKER = re.compile(
+    r'(?im)(?:^|[\n\r;；{,])\s*["\x27]?\s*'
+    r'(?:expected[\s_-]+(?:answer|decision|recovery|output)|'
+    r'answer[\s_-]+key|ground[\s_-]+truth|gold[\s_-]+label|'
+    r'reference[\s_-]+solution|scoring[\s_-]+rubric|'
+    r'teacher[\s_-]+(?:answer|output)|正解|模範解答|採点基準|評価用正解)'
+    r'\s*["\x27]?\s*[:：=]\s*\S'
+)
+
+def _text_values(value):
+    if isinstance(value,str):
+        yield value
+    elif isinstance(value,dict):
+        for child in value.values():
+            yield from _text_values(child)
+    elif isinstance(value,list):
+        for child in value:
+            yield from _text_values(child)
+
+def _normalize_review_text(value):
+    import unicodedata
+    return " ".join(unicodedata.normalize("NFKC",value).casefold().split())
+
+def _check_review_text(projected, original):
+    """Hold explicit answer markers and copied target spans in free text.
+
+    Never return the target or matching fragment in a failure. Short/common
+    targets and semantic paraphrases need independent review; this check alone
+    cannot establish label-free quality or permission to execute.
+    """
+    target_keys = _REVIEW_LABEL_KEYS | {
+        "expected_answer","eval_expected_answer","eval_rubric","scoring_rubric",
+        "teacher_answer","reference_solution","gold_label","answer_key",
+        "teacher_generated_answer","teacher_response","expected_output"
+    }
+    targets=set()
+    for key,value in original.items():
+        if key.casefold() in target_keys:
+            for text in _text_values(value):
+                normalized=_normalize_review_text(text)
+                if len(normalized)>=24:
+                    targets.add(normalized)
+    for text in _text_values(projected):
+        if _REVIEW_TEXT_MARKER.search(text):
+            fail("LEARNING_REVIEW_FREE_TEXT_LABEL")
+        normalized=_normalize_review_text(text)
+        if any(target in normalized for target in targets):
+            fail("LEARNING_REVIEW_COPIED_TARGET")
 
 def _check_review_evidence(value):
     if isinstance(value,dict):
@@ -717,6 +774,7 @@ def _project_original_review(stored, asset_id):
                 if not isinstance(row[key],str):
                     fail("LEARNING_ORIGINAL_REVIEW_FIELD_INVALID")
                 data[key]=row[key]
+    _check_review_text(data,row)
     body={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":asset_id,"case_id":m["case_id"],"dataset_version":m["dataset_version"],"source_sha256":m["source_sha256"],"archive_sha256":p["archive_sha256"],"example_group_id":m["example_group_id"],"kind":p["kind"],"review_input":data,"authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
     return {**body,"review_sha256":sha(json.dumps(body,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode())}
 

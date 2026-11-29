@@ -144,7 +144,7 @@ def build_generic(version,descriptors,members):
             info=zipfile.ZipInfo(name);info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,raw)
     return buf.getvalue()
 
-def inspect(raw,expected_sha):
+def inspect(raw,expected_sha,*,on_train_row=None):
     if not raw or len(raw)>32*1024*1024 or sha(raw)!=expected_sha: fail("ORIGINAL_ARCHIVE_HASH")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         infos=z.infolist();names=[i.filename for i in infos]
@@ -185,5 +185,7 @@ def inspect(raw,expected_sha):
                 r={"schema_version":SCHEMA_VERSION,"learning_asset_id":f"original-v{version}:{case}","dataset_version":version,"case_id":case,"source_sha256":sha(line),"verification_state":"candidate","split":split,"example_group_id":"prompt:"+p,"rights":{"classification":"internal_only","external_transmission":"unknown","local_learning":"unknown","public_git_export":"denied"},"kb_search_eligible":False,"provenance":{"origin":"owner_original_upload","archive_sha256":expected_sha,"member":n,"line":index,"kind":kind,"prompt_sha256":p}}
                 if generic:r["provenance"].update(source_id=d["source_id"],source_file_sha256=d["sha256"],lineage_sha256=d["lineage_sha256"])
                 assert_isolated_storage_allowed(r);records.append(r)
+                if on_train_row is not None and split=="train":
+                    on_train_row(r,line)
         validate_learning_bundle(records,expected_dataset_version=version)
         return manifest,records
