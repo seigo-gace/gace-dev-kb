@@ -55,3 +55,37 @@ class ReusableEvidenceTests(unittest.TestCase):
         self.assertEqual(result["references"][0]["missing_training_fields"],[])
         self.assertEqual(result["training_ready_count"],0)
         self.assertFalse(result["references"][0]["execution_authorized"])
+
+    def test_active_unit_candidates_keep_original_refs_and_never_admit(self):
+        from learning_asset_reusable_evidence import read_active_learning_candidates
+        self.meta.update(knowledge_kind="test",source_paths=["tests/example.py"],
+                         integrity={"asset_hash":"b"*64,"bundle_hash":"c"*64},
+                         provenance={"source":"fixture"})
+        self.meta["_gace"].update(repository="fixture/repo",source="modulecatalog:fixture/repo@"+self.commit+"#assets/asset-1::unit-1")
+        self.write_snapshot()
+        result=read_active_learning_candidates(self.root)
+        self.assertEqual(result["candidate_count"],1)
+        self.assertEqual(result["complete_source_reference_count"],1)
+        self.assertEqual(result["linked_case_candidate_count"],1)
+        unit=result["candidates"][0]
+        self.assertEqual(unit["linked_case_refs"][0]["case_id"],"case-1")
+        self.assertEqual(unit["local_learning_rights"],"unknown")
+        self.assertFalse(unit["training_ready"])
+        self.assertNotIn("test_content",json.dumps(result))
+        self.assertEqual(result,read_active_learning_candidates(self.root,knowledge_ids=["unit-1"],expected_snapshot_sha256=result["snapshot_sha256"]))
+        with self.assertRaisesRegex(LearningAssetContractError,"KNOWLEDGE_IDS_INVALID"):
+            read_active_learning_candidates(self.root,knowledge_ids=["unit-1","unit-1"])
+        self.meta["source_paths"]=["tests/other.py"];self.write_snapshot()
+        next_result=read_active_learning_candidates(self.root)
+        self.assertEqual(next_result["candidates"][0]["stable_candidate_id"],unit["stable_candidate_id"])
+        self.assertNotEqual(next_result["candidates"][0]["candidate_binding_sha256"],unit["candidate_binding_sha256"])
+        self.assertEqual(next_result["linked_case_candidate_count"],0)
+        with self.assertRaisesRegex(LearningAssetContractError,"SNAPSHOT_MISMATCH"):
+            read_active_learning_candidates(self.root,expected_snapshot_sha256=result["snapshot_sha256"])
+    
+    def test_incomplete_unit_is_held(self):
+        from learning_asset_reusable_evidence import read_active_learning_candidates
+        result=read_active_learning_candidates(self.root)
+        self.assertEqual(result["complete_source_reference_count"],0)
+        self.assertEqual(result["training_ready_count"],0)
+        self.assertTrue(result["candidates"][0]["missing_source_fields"])

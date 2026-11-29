@@ -154,3 +154,35 @@ class InitialSelectionReviewTests(unittest.TestCase):
         self.assertEqual(result["holdout_unassessed_count"],1)
         self.assertFalse(result["execution_authorized"])
         self.assertNotIn("HIDDEN LABEL",json.dumps(result))
+
+    def test_transitive_lineage_reaches_cross_split_family(self):
+        def rec(a,split,digest,parents):
+            return {"learning_asset_id":a,"split":split,"source_sha256":digest,
+                    "provenance":{"archive_sha256":digest,"source_file_sha256":digest,"lineage_sha256":parents}}
+        a,b,c,d=("a"*64,"b"*64,"c"*64,"d"*64)
+        records=[rec("train-a","train",a,[]),rec("train-b","train",b,[a]),
+                 rec("eval-c","eval",c,[b]),rec("different","train",d,[])]
+        within,cross=family._lineage_review(records,{"train-a","train-b","different"})
+        self.assertEqual(within,{"train-a","train-b"})
+        self.assertEqual(cross,{"train-a","train-b"})
+
+    def test_calibration_reports_misses_and_counterexample_holds(self):
+        # Explicit synthetic labels: opposite actions are distinct even when
+        # wording overlaps; a fully rewritten problem can be missed.
+        prompts=["Preserve the database backup before changing the production schema.",
+                 "Preserve the database backup before changing the production schema and verify it.",
+                 "Delete the database backup before changing the production schema.",
+                 "Keep a recoverable copy ahead of a live table migration.",
+                 "画像の文字色を変更して読みやすさを検証する",
+                 "画像の文字色を変更して読みやすさを検証すること"]
+        labels=[(0,1,True),(0,2,False),(0,3,True),(0,4,False),(4,5,True)]
+        result=family.measure_family_screen(prompts,labels)
+        self.assertEqual(sum(result[k] for k in ("true_positive","false_positive","false_negative","true_negative")),5)
+        self.assertGreaterEqual(result["false_negative"],1)
+        self.assertGreaterEqual(result["false_positive"],1)
+        self.assertFalse(result["semantic_verified"])
+        self.assertFalse(result["execution_authorized"])
+        self.assertNotIn(prompts[0],json.dumps(result))
+        self.assertEqual(result,family.measure_family_screen(prompts,labels))
+        with self.assertRaisesRegex(LearningAssetContractError,"CALIBRATION_PAIR_INVALID"):
+            family.measure_family_screen(prompts,[(0,1,True),(0,1,False)])

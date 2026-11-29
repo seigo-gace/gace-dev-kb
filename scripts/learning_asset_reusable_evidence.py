@@ -4,9 +4,8 @@ No new index, DB, owner grant, model training, search-corpus write or external
 transport. The local review material is not a label-free teacher input.
 """
 import re
-import stat
 from pathlib import Path
-from learning_asset_store import _real_dir, _json, _jsonl, _dump, sha, fail
+from learning_asset_store import _real_dir, _read_regular_bytes, _json, _jsonl, _dump, sha, fail
 
 _FIELDS=("casesSha256","knowledgeMetadataSha256","deliveryManifestSha256")
 _NAMES=("cases.jsonl","knowledge-metadata.jsonl","delivery-manifest.json")
@@ -19,14 +18,8 @@ def _child(root,*parts):
     return root
 
 def _read(path,limit):
-    st=path.lstat()
-    if not stat.S_ISREG(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400 or st.st_size>limit:
-        fail("LEARNING_REUSE_FILE_UNSAFE")
-    with path.open("rb") as f:
-        data=f.read(limit+1)
-    if len(data)>limit:
-        fail("LEARNING_REUSE_FILE_UNSAFE")
-    return data
+    # Use the same bounded and race-checked read as original intake.
+    return _read_regular_bytes(path,limit)
 
 def _authority(path):
     raw=_read(path,1024*1024)
@@ -66,15 +59,21 @@ def _snapshot(root):
         fail("LEARNING_REUSE_ACTIVE_CHANGED")
     binding={"schema":"gace.kb.active-case-evidence.v1","catalog_commit":commit.lower(),"case_count":len(cases),"knowledge_count":len(metadata),"sidecar_sha256":{n:sha(blobs[n]) for n in _NAMES}}
     snapshot_sha256=sha(_dump(binding).encode())
-    parents={}
-    for _,row in metadata:
+    parents={};units={};unit_ids=set()
+    for raw,row in metadata:
         parent=row.get("parent_asset_id")
         gace=row.get("_gace")
         verification=row.get("verification")
         if not isinstance(parent,str) or not parent or not isinstance(gace,dict) or gace.get("commit")!=commit or not isinstance(verification,dict) or verification.get("status")!="verified":
             fail("LEARNING_REUSE_PARENT_PROVENANCE_INVALID")
-        parents.setdefault(parent,[]).append(row["knowledge_id"])
-    return binding,snapshot_sha256,parents,cases
+        kid=row.get("knowledge_id")
+        if not isinstance(kid,str) or not kid or kid in unit_ids:
+            fail("LEARNING_REUSE_KNOWLEDGE_ID_INVALID")
+        unit_ids.add(kid)
+        parents.setdefault(parent,[]).append(kid)
+        # Retain the exact source line only in this local snapshot.
+        units[kid]=(sha(raw),row)
+    return binding,snapshot_sha256,parents,cases,units
 
 def read_active_case_evidence(root, *, case_ids=None, include_local_review_payload=False, expected_snapshot_sha256=None):
     """Discover references or return an exact local review-only case batch."""
@@ -84,7 +83,7 @@ def read_active_case_evidence(root, *, case_ids=None, include_local_review_paylo
         case_ids=tuple(case_ids)
     if include_local_review_payload and (case_ids is None or not isinstance(expected_snapshot_sha256,str)):
         fail("LEARNING_REUSE_REVIEW_SNAPSHOT_REQUIRED")
-    binding,digest,parents,cases=_snapshot(root)
+    binding,digest,parents,cases,units=_snapshot(root)
     if expected_snapshot_sha256 is not None and expected_snapshot_sha256!=digest:
         fail("LEARNING_REUSE_SNAPSHOT_MISMATCH")
     references={}
@@ -104,3 +103,84 @@ def read_active_case_evidence(root, *, case_ids=None, include_local_review_paylo
         ref,row=references[i]
         out.append({"reference":ref,"local_review_only":row} if include_local_review_payload else ref)
     return {**binding,"snapshot_sha256":digest,"authority":"SOURCE_EVIDENCE_ONLY","execution_authorized":False,"training_ready_count":0,"references":out}
+
+def read_active_learning_candidates(root, *, knowledge_ids=None, expected_snapshot_sha256=None):
+    """Local, metadata-only candidate discovery from verified ACTIVE units.
+
+    Original line digests, stable identities, catalog/source paths and source
+    provenance remain attached. No source text, answers, inferred scenario,
+    model capability, rights grant or training eligibility is emitted.
+    This is a view of the existing assets, not another persistent KB/index.
+    """
+    binding,digest,parents,cases,units=_snapshot(root)
+    if expected_snapshot_sha256 is not None and expected_snapshot_sha256!=digest:
+        fail("LEARNING_REUSE_SNAPSHOT_MISMATCH")
+    if knowledge_ids is None:
+        ids=sorted(units)
+    elif (not isinstance(knowledge_ids,(list,tuple)) or not knowledge_ids
+          or not all(isinstance(i,str) and i for i in knowledge_ids)
+          or len(set(knowledge_ids))!=len(knowledge_ids)):
+        fail("LEARNING_REUSE_KNOWLEDGE_IDS_INVALID")
+    else:
+        ids=list(knowledge_ids)
+    if any(i not in units for i in ids):
+        fail("LEARNING_REUSE_KNOWLEDGE_NOT_FOUND")
+    case_map={}
+    for raw,row in cases:
+        parent=row.get("parent_asset_id");case=row.get("case_id");source=row.get("source_test")
+        if (parent not in parents or not isinstance(case,str) or not case
+            or not isinstance(source,str) or not source
+            or not isinstance(row.get("test_content"),str) or not row["test_content"].strip()):
+            fail("LEARNING_REUSE_CASE_PROVENANCE_INVALID")
+        key=(parent,case)
+        if key in case_map:
+            fail("LEARNING_REUSE_CASE_PROVENANCE_INVALID")
+        case_map[key]={"case_id":case,"source_test":source,"source_sha256":sha(raw),
+                       "result":row.get("result"),
+                       "missing_training_fields":[k for k in ("scenario","input","expected","actual") if row.get(k) in (None,"",[],{})]}
+    by_source={}
+    for (parent,_),case in case_map.items():
+        by_source.setdefault((parent,case["source_test"]),[]).append(case)
+    out=[]
+    for kid in ids:
+        line_digest,row=units[kid]
+        parent=row["parent_asset_id"];gace=row["_gace"]
+        repo=gace.get("repository");source=gace.get("source")
+        paths=row.get("source_paths");integrity=row.get("integrity");kind=row.get("knowledge_kind")
+        provenance=row.get("provenance")
+        missing=[]
+        if not isinstance(repo,str) or not repo.strip() or not isinstance(source,str) or not source.strip():
+            missing.append("repository_source_reference")
+        if not isinstance(paths,list) or not paths or not all(isinstance(p,str) and p.strip() for p in paths):
+            missing.append("source_paths");paths=[]
+        if not isinstance(kind,str) or not kind:
+            missing.append("knowledge_kind");kind=None
+        if not isinstance(integrity,dict) or not all(isinstance(integrity.get(k),str) and re.fullmatch("[a-fA-F0-9]{64}",integrity[k]) for k in ("asset_hash","bundle_hash")):
+            missing.append("source_integrity")
+        if not isinstance(provenance,dict) or not provenance:
+            missing.append("source_provenance")
+        matched={}
+        for path in paths:
+            for case in by_source.get((parent,path),[]):
+                matched[case["case_id"]]=case
+        case_refs=[matched[k] for k in sorted(matched)]
+        # Knowledge ID is the existing stable unit identity. Use no changing
+        # catalog revision in the stable key; the versioned binding includes it.
+        stable=sha(_dump([repo,parent,kid]).encode())
+        reference={"stable_candidate_id":"kb-unit:"+stable,"knowledge_id":kid,
+                   "parent_asset_id":parent,"catalog_commit":binding["catalog_commit"],
+                   "source_line_sha256":line_digest,"knowledge_kind":kind,
+                   "repository":repo if isinstance(repo,str) else None,
+                   "source_reference":source if isinstance(source,str) else None,
+                   "source_paths":sorted(set(paths)),
+                   "source_asset_sha256":integrity.get("asset_hash") if isinstance(integrity,dict) else None,
+                   "source_bundle_sha256":integrity.get("bundle_hash") if isinstance(integrity,dict) else None,
+                   "linked_case_refs":case_refs,"source_verification_status":"verified",
+                   "missing_source_fields":missing,"local_learning_rights":"unknown",
+                   "independent_learning_verification":False,"training_ready":False,
+                   "authority":"SOURCE_EVIDENCE_ONLY","execution_authorized":False}
+        out.append({**reference,"candidate_binding_sha256":sha(_dump(reference).encode())})
+    return {**binding,"snapshot_sha256":digest,"candidate_count":len(out),
+            "complete_source_reference_count":sum(not x["missing_source_fields"] for x in out),
+            "linked_case_candidate_count":sum(bool(x["linked_case_refs"]) for x in out),
+            "training_ready_count":0,"execution_authorized":False,"candidates":out}

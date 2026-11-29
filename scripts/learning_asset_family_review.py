@@ -168,10 +168,11 @@ def _exact_review(records, train_ids):
 
 
 def _lineage_review(records, train_ids):
-    """Use indexed source ancestry as a review signal, not a semantic verdict.
+    """Hold transitive declared ancestry without confusing it with equality.
 
-    Shared file/archival ancestry can cover distinct examples. Never merge
-    or delete them automatically; hold ambiguous cross-source families.
+    Only explicitly cited digests create edges. Merely sharing an archive
+    or file is not a declaration of the same problem. Preserve the original
+    rows and all counterexamples; ambiguous groups require owner review.
     """
     origins=defaultdict(list)
     descendants=defaultdict(list)
@@ -182,8 +183,18 @@ def _lineage_review(records, train_ids):
             origins[digest].append(r)
         for digest in set(p.get("lineage_sha256",())):
             descendants[digest].append(r)
-    within=set()
-    cross=set()
+    by_id={r["learning_asset_id"]:r for r in records}
+    parent={}
+    def find(a):
+        parent.setdefault(a,a)
+        while parent[a]!=a:
+            parent[a]=parent[parent[a]]
+            a=parent[a]
+        return a
+    def union(a,b):
+        a,b=find(a),find(b)
+        if a!=b:
+            parent[max(a,b)]=min(a,b)
     for digest,derived in descendants.items():
         members={r["learning_asset_id"]:r
                  for r in origins.get(digest,[])+derived}
@@ -191,12 +202,56 @@ def _lineage_review(records, train_ids):
                   r["provenance"]["archive_sha256"]) for r in members.values()}
         if len(sources)<2:
             continue
-        candidates=set(members)&train_ids
-        if candidates and any(r["split"]!="train" for r in members.values()):
-            cross.update(candidates)
-        if len(members)>1 and candidates:
+        ids=sorted(members)
+        for aid in ids[1:]:
+            union(ids[0],aid)
+    components=defaultdict(set)
+    for aid in parent:
+        components[find(aid)].add(aid)
+    within=set();cross=set()
+    for members in components.values():
+        candidates=members&train_ids
+        if len(members)>1:
             within.update(candidates)
+        if candidates and any(by_id[aid]["split"]!="train" for aid in members):
+            cross.update(candidates)
     return within,cross
+
+
+def measure_family_screen(prompts, adjudicated_pairs, *, jaccard=.45, containment=.80, shared_min=12):
+    """Offline calibration only; explicit labels are not rights or authority.
+
+    Report screening false positives/negatives on an independently supplied
+    labeled sample. No raw prompt, label answer or evaluation identity in the
+    result; no persistent threshold change or automatic admission.
+    """
+    if (not isinstance(prompts,(list,tuple)) or len(prompts)<2
+            or not all(isinstance(p,str) and p.strip() for p in prompts)
+            or not isinstance(adjudicated_pairs,(list,tuple)) or not adjudicated_pairs):
+        fail("LEARNING_FAMILY_CALIBRATION_INVALID")
+    labels={}
+    for pair in adjudicated_pairs:
+        if not isinstance(pair,(list,tuple)) or len(pair)!=3:
+            fail("LEARNING_FAMILY_CALIBRATION_PAIR_INVALID")
+        i,j,duplicate=pair
+        if type(i) is not int or type(j) is not int or not 0<=i<j<len(prompts) or type(duplicate) is not bool or (i,j) in labels:
+            fail("LEARNING_FAMILY_CALIBRATION_PAIR_INVALID")
+        labels[i,j]=duplicate
+    features=[_shingles(p) for p in prompts]
+    hits,pairs,skipped=_screen(features,jaccard=jaccard,containment=containment,shared_min=shared_min)
+    found={(i,j) for i,j,_,_ in hits}
+    normalized=[" ".join(unicodedata.normalize("NFKC",p).casefold().split()) for p in prompts]
+    stats={"true_positive":0,"false_positive":0,"false_negative":0,"true_negative":0}
+    for (i,j),duplicate in labels.items():
+        hit=(i,j) in found or normalized[i]==normalized[j]
+        key=("true_" if hit==duplicate else "false_")+("positive" if hit else "negative")
+        stats[key]+=1
+    body={"schema":"gace.kb.family-screen-calibration.v1","labeled_pairs":len(labels),
+          "prompt_count":len(prompts),"thresholds":{"jaccard":jaccard,"containment":containment,"shared_min":shared_min},
+          "sample_sha256":sha(_dump([list(prompts),list(adjudicated_pairs)]).encode()),
+          "candidate_pairs":pairs,"skipped_common_shingles":skipped,**stats,
+          "semantic_verified":False,"execution_authorized":False}
+    return {**body,"calibration_sha256":sha(_dump(body).encode())}
 
 
 def review_candidate_families(root,asset_ids):
