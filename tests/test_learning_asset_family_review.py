@@ -67,3 +67,48 @@ class InitialSelectionReviewTests(unittest.TestCase):
         c="画像表示の配色を調整し読みやすさを確認する"
         hits,_,_=family._screen([family._shingles(x) for x in (a,b,c)])
         self.assertEqual([(i,j) for i,j,_,_ in hits],[(0,1)])
+
+    def test_general_family_review_across_versions_and_lineage(self):
+        old=self.rows["sft-a"]["provenance"]["source_file_sha256"]
+        version="2027.1.84"
+        rows={
+            "repeat.jsonl":("training_sft",[{"id":"sft-b",
+                "instruction":"Review the payment transaction and preserve the original ledger before applying correction; do not commit",
+                "context":"fixture"}],[]),
+            "derived.jsonl":("training_sft",[{"id":"derived-a",
+                "instruction":"Reconcile account adjustments using source receipts",
+                "context":"fixture"}],[old]),
+            "distinct.jsonl":("training_sft",[{"id":"distinct-a",
+                "instruction":"画像表示の配色を調整し読みやすさを確認する",
+                "context":"fixture"}],[]),
+        }
+        blobs={};descriptors={}
+        for name,(role,items,lineage) in rows.items():
+            raw="".join(json.dumps(x)+"\n" for x in items).encode()
+            blobs[name]=raw
+            descriptors[name]={"role":role,"source_id":"fixture",
+                "sha256":store.sha(raw),"bytes":len(raw),"count":len(items),
+                "lineage_sha256":lineage}
+        raw=intake.build_generic(version,descriptors,blobs)
+        p=self.root/"another.zip";p.write_bytes(raw)
+        store.register(self.root,p,store.sha(raw))
+        _,records=intake.inspect(raw,store.sha(raw))
+        new={r["case_id"]:r["learning_asset_id"] for r in records}
+        old_id=self.rows["sft-b"]["learning_asset_id"]
+        ids=[old_id,new["sft-b"],new["derived-a"],new["distinct-a"]]
+        a=store.review_candidate_families(self.root,ids)
+        self.assertEqual(a,store.review_candidate_families(self.root,ids))
+        self.assertIn(old_id,a["hold_reasons"]["exact_train"])
+        self.assertIn(new["sft-b"],a["hold_reasons"]["exact_train"])
+        self.assertIn(new["derived-a"],a["hold_reasons"]["lineage_train"])
+        self.assertEqual(a["unflagged_review_only_asset_ids"],[new["distinct-a"]])
+        self.assertEqual(a["holdout_unassessed_count"],1)
+        self.assertFalse(a["semantic_verified"])
+        self.assertFalse(a["execution_authorized"])
+        self.assertFalse(a["rights_verified"])
+        for secret in ("PRIVATE EVAL LABEL","HIDDEN LABEL","Hidden test prompt","dev-a","held-a"):
+            self.assertNotIn(secret,json.dumps(a))
+        with self.assertRaisesRegex(LearningAssetContractError,"DUPLICATE_ID"):
+            store.review_candidate_families(self.root,[old_id,old_id])
+        with self.assertRaisesRegex(LearningAssetContractError,"NOT_ACTIVE_TRAIN_CANDIDATE"):
+            store.review_candidate_families(self.root,[self.rows["dev-a"]["learning_asset_id"]])

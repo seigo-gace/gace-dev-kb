@@ -685,6 +685,12 @@ def review_initial_selection(root: Path, receipt):
     return review(root,receipt)
 
 
+def review_candidate_families(root: Path, asset_ids):
+    """General candidate-family review; no training grant or evaluation output."""
+    from learning_asset_family_review import review_candidate_families as review
+    return review(root,asset_ids)
+
+
 def verify(root: Path):
     db = _connect(root)
     try:
@@ -711,6 +717,8 @@ def main():
     get.add_argument("--view", choices=("metadata", "training-input"), default="metadata")
     sub.add_parser("verify")
     sub.add_parser("list-reusable-case-evidence")
+    family = sub.add_parser("review-candidate-families")
+    family.add_argument("--id", action="append", required=True)
     gate = sub.add_parser("audit-dataset-gate")
     gate.add_argument("--target-model", required=True)
     args = parser.parse_args()
@@ -724,6 +732,8 @@ def main():
                       else get_candidate(args.kb_root,args.id))
         elif args.action == "list-reusable-case-evidence":
             result=read_reusable_case_evidence(args.kb_root)
+        elif args.action == "review-candidate-families":
+            result = review_candidate_families(args.kb_root,args.id)
         elif args.action == "audit-dataset-gate":
             result = audit_dataset_gate(args.kb_root,args.target_model)
         else:
