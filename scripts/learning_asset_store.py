@@ -820,6 +820,12 @@ def get_original_review_batch(root: Path, asset_ids):
     return [_project_original_review(row,asset_id) for row,asset_id in zip(stored,asset_ids)]
 
 
+def read_reusable_learning_candidates(root: Path, *, knowledge_ids=None, expected_snapshot_sha256=None):
+    """Existing ACTIVE KB source references; no training or teacher grant."""
+    from learning_asset_reusable_evidence import read_active_learning_candidates
+    return read_active_learning_candidates(root,knowledge_ids=knowledge_ids,expected_snapshot_sha256=expected_snapshot_sha256)
+
+
 def read_reusable_case_evidence(root: Path, *, case_ids=None, include_local_review_payload=False, expected_snapshot_sha256=None):
     """Existing ACTIVE KB case references; no training or teacher grant."""
     from learning_asset_reusable_evidence import read_active_case_evidence
@@ -992,6 +998,9 @@ def main():
     restore.add_argument("--sha256", required=True)
     restore.add_argument("--backup", required=True, type=Path)
     sub.add_parser("list-reusable-case-evidence")
+    reusable = sub.add_parser("list-reusable-learning-candidates")
+    reusable.add_argument("--knowledge-id", action="append")
+    reusable.add_argument("--snapshot-sha256")
     family = sub.add_parser("review-candidate-families")
     family.add_argument("--id", action="append", required=True)
     gate = sub.add_parser("audit-dataset-gate")
@@ -1011,6 +1020,8 @@ def main():
             result = restore_excluded_archive(args.kb_root,args.archive,args.sha256,args.backup)
         elif args.action == "list-reusable-case-evidence":
             result=read_reusable_case_evidence(args.kb_root)
+        elif args.action == "list-reusable-learning-candidates":
+            result=read_reusable_learning_candidates(args.kb_root,knowledge_ids=args.knowledge_id,expected_snapshot_sha256=args.snapshot_sha256)
         elif args.action == "review-candidate-families":
             result = review_candidate_families(args.kb_root,args.id)
         elif args.action == "audit-dataset-gate":

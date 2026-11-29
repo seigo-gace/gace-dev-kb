@@ -40,7 +40,7 @@ def _snapshot(root):
         fail("LEARNING_REUSE_COMMIT_INVALID")
     receipt_path=_child(root,"data","knowledge-intake","modulecatalog","receipts")/(commit+".json")
     rb,r=_authority(receipt_path)
-    if m.get("status")!="ACTIVE" or r.get("status")!="ACTIVE" or any(x.get("catalogCommit")!=commit or x.get("projectionSchemaVersion")!=2 for x in (m,s,r)):
+    if any(x.get("status")!="ACTIVE" or x.get("catalogCommit")!=commit or x.get("projectionSchemaVersion")!=2 for x in (m,s,r)):
         fail("LEARNING_REUSE_ACTIVE_AUTHORITY_MISMATCH")
     blobs={}
     for field,name in zip(_FIELDS,_NAMES):
@@ -125,7 +125,7 @@ def read_active_learning_candidates(root, *, knowledge_ids=None, expected_snapsh
         ids=list(knowledge_ids)
     if any(i not in units for i in ids):
         fail("LEARNING_REUSE_KNOWLEDGE_NOT_FOUND")
-    case_map={}
+    case_map={};case_ids=set()
     for raw,row in cases:
         parent=row.get("parent_asset_id");case=row.get("case_id");source=row.get("source_test")
         if (parent not in parents or not isinstance(case,str) or not case
@@ -133,8 +133,9 @@ def read_active_learning_candidates(root, *, knowledge_ids=None, expected_snapsh
             or not isinstance(row.get("test_content"),str) or not row["test_content"].strip()):
             fail("LEARNING_REUSE_CASE_PROVENANCE_INVALID")
         key=(parent,case)
-        if key in case_map:
+        if case in case_ids:
             fail("LEARNING_REUSE_CASE_PROVENANCE_INVALID")
+        case_ids.add(case)
         case_map[key]={"case_id":case,"source_test":source,"source_sha256":sha(raw),
                        "result":row.get("result"),
                        "missing_training_fields":[k for k in ("scenario","input","expected","actual") if row.get(k) in (None,"",[],{})]}
@@ -149,7 +150,8 @@ def read_active_learning_candidates(root, *, knowledge_ids=None, expected_snapsh
         paths=row.get("source_paths");integrity=row.get("integrity");kind=row.get("knowledge_kind")
         provenance=row.get("provenance")
         missing=[]
-        if not isinstance(repo,str) or not repo.strip() or not isinstance(source,str) or not source.strip():
+        if (not isinstance(repo,str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",repo)
+            or source!=f"modulecatalog:{repo}@{gace.get('commit')}#assets/{parent}::{kid}"):
             missing.append("repository_source_reference")
         if not isinstance(paths,list) or not paths or not all(isinstance(p,str) and p.strip() for p in paths):
             missing.append("source_paths");paths=[]
@@ -180,6 +182,8 @@ def read_active_learning_candidates(root, *, knowledge_ids=None, expected_snapsh
                    "independent_learning_verification":False,"training_ready":False,
                    "authority":"SOURCE_EVIDENCE_ONLY","execution_authorized":False}
         out.append({**reference,"candidate_binding_sha256":sha(_dump(reference).encode())})
+    if len({x["stable_candidate_id"] for x in out})!=len(out):
+        fail("LEARNING_REUSE_DUPLICATE_STABLE_CANDIDATE")
     return {**binding,"snapshot_sha256":digest,"candidate_count":len(out),
             "complete_source_reference_count":sum(not x["missing_source_fields"] for x in out),
             "linked_case_candidate_count":sum(bool(x["linked_case_refs"]) for x in out),

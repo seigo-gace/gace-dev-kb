@@ -89,3 +89,17 @@ class ReusableEvidenceTests(unittest.TestCase):
         self.assertEqual(result["complete_source_reference_count"],0)
         self.assertEqual(result["training_ready_count"],0)
         self.assertTrue(result["candidates"][0]["missing_source_fields"])
+
+    def test_existing_store_reader_checks_source_reference_and_active_state(self):
+        self.meta.update(knowledge_kind="test",source_paths=["tests/example.py"],
+                         integrity={"asset_hash":"b"*64,"bundle_hash":"c"*64},
+                         provenance={"source":"fixture"})
+        self.meta["_gace"].update(repository="fixture/repo",source="wrong source")
+        self.write_snapshot()
+        result=store.read_reusable_learning_candidates(self.root)
+        self.assertIn("repository_source_reference",result["candidates"][0]["missing_source_fields"])
+        self.assertEqual(result["complete_source_reference_count"],0)
+        value=json.loads(self.state.read_text(encoding="utf-8"))
+        value["status"]="ACCEPTED";self.state.write_text(json.dumps(value),encoding="utf-8")
+        with self.assertRaisesRegex(LearningAssetContractError,"ACTIVE_AUTHORITY_MISMATCH"):
+            store.read_reusable_learning_candidates(self.root)
