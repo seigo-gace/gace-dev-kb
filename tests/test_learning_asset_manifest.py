@@ -59,3 +59,42 @@ class ManifestIntakeTests(unittest.TestCase):
         raw=json.dumps(d).encode();p.write_bytes(raw)
         with self.assertRaisesRegex(LearningAssetContractError,"MEMBER_NAME"):
             store.register_original_manifest(self.root,p,store.sha(raw))
+
+    def test_generic_inspection_parses_each_member_once(self):
+        p,h=self.write()
+        spec=json.loads(p.read_text())
+        members={name:(self.inbox/name).read_bytes() for name in spec["files"]}
+        raw=intake.build_generic(spec["version"],spec["files"],members)
+        train=[];family=[];dev=[]
+        with patch.object(intake,"rows",wraps=intake.rows) as parse_rows:
+            m,records=intake.inspect(raw,store.sha(raw),on_train_row=lambda r,line:train.append(r),
+                                     on_family_prompt=lambda r,prompt:family.append(r),
+                                     on_dev_fingerprints=dev.append)
+        self.assertEqual(parse_rows.call_count,len(members))
+        self.assertEqual(len(records),4)
+        self.assertEqual(len(train),2)
+        self.assertEqual(len(family),3)
+        self.assertEqual(len(dev),1)
+        self.assertFalse(dev[0])
+        self.assertEqual(m["counts"]["holdout"],1)
+
+    def test_generic_invalid_manifest_cannot_return_callback_rows(self):
+        import io,zipfile
+        p,h=self.write()
+        spec=json.loads(p.read_text())
+        members={name:(self.inbox/name).read_bytes() for name in spec["files"]}
+        raw=intake.build_generic(spec["version"],spec["files"],members)
+        buf=io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(raw)) as src,zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as dest:
+            for name in src.namelist():
+                content=src.read(name)
+                if name=="dataset_manifest.json":
+                    m=json.loads(content);m["counts"]["sft"]+=1;content=json.dumps(m).encode()
+                dest.writestr(name,content)
+        callbacks=[]
+        bad=buf.getvalue()
+        with self.assertRaisesRegex(LearningAssetContractError,"REBUILD_MISMATCH"):
+            intake.inspect(bad,store.sha(bad),on_train_row=lambda *args:callbacks.append(args),
+                           on_family_prompt=lambda *args:callbacks.append(args),
+                           on_dev_fingerprints=lambda *args:callbacks.append(args))
+        self.assertEqual(callbacks,[])

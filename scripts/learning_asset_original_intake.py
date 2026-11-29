@@ -96,7 +96,7 @@ def safe_jsonl_name(name):
         fail("ORIGINAL_MANIFEST_MEMBER_NAME")
     return p
 
-def _generic_manifest(version, descriptors, members):
+def _generic_manifest(version, descriptors, members, *, on_record=None):
     """Validate declared source bytes and derive counts; never infer usage rights."""
     if not isinstance(version,str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+){1,5}",version) or len(version)>40:
         fail("ORIGINAL_MANIFEST_VERSION")
@@ -121,18 +121,27 @@ def _generic_manifest(version, descriptors, members):
         raw=members[name]
         if not isinstance(raw,bytes) or len(raw)>32*1024*1024 or type(d["bytes"]) is not int or d["bytes"]!=len(raw) or d["sha256"]!=sha(raw):
             fail("ORIGINAL_MEMBER_HASH")
-        if d["sha256"] in excluded or excluded.intersection(lineage) or any(x.encode() in raw.lower() for x in excluded):
+        lowered=raw.lower()
+        if d["sha256"] in excluded or excluded.intersection(lineage) or any(x.encode() in lowered for x in excluded):
             fail("ORIGINAL_SOURCE_EXCLUDED")
+        del lowered
         kind=ROLE.get(role,role)
-        parsed=list(rows(raw))
-        if type(d["count"]) is not int or d["count"]<1 or d["count"]!=len(parsed):
+        if type(d["count"]) is not int or d["count"]<1:
             fail("ORIGINAL_SOURCE_COUNT_MISMATCH")
-        counts[kind]+=len(parsed)
-        if kind in {"sft","recovery"}:
-            for _,row in parsed:
+        count=0
+        for index,(line,row) in enumerate(rows(raw),1):
+            count=index
+            normalized=None;prompt_digest=None
+            if kind in {"sft","recovery"}:
                 if not isinstance(row.get("instruction"),str) or not row["instruction"].strip() or not isinstance(row.get("context"),str) or not row["context"].strip():
                     fail("ORIGINAL_MANIFEST_REVIEW_FIELDS")
-                groups.add(sha(" ".join(row["instruction"].casefold().split()).encode()))
+                normalized=" ".join(row["instruction"].casefold().split())
+                prompt_digest=sha(normalized.encode());groups.add(prompt_digest)
+            if on_record is not None and kind not in {"sources","original_text"}:
+                on_record(name,d,index,line,row,normalized,prompt_digest)
+        if count!=d["count"]:
+            fail("ORIGINAL_SOURCE_COUNT_MISMATCH")
+        counts[kind]+=count
     counts["unique_training_scenarios"]=len(groups)
     return {"schema":GENERIC_SCHEMA,"dataset_name":"DebugAI Orchestration Distillation Dataset","version":version,"training_status":"candidate_original_unverified","independent_eval_required":True,"files":descriptors,"counts":counts,"group_basis":"exact_normalized_instruction_only_not_semantic_verification"}
 
@@ -160,8 +169,33 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fi
         if set(names)!=set(desc)|{"dataset_manifest.json"}:fail("ORIGINAL_MEMBER_SET")
         members={n:z.read(n) for n in desc}
         generic=manifest["schema"]==GENERIC_SCHEMA
+        records=[];seen=set();splits={}
+        pending_train=[];pending_family=[];pending_dev=set()
+        version=manifest.get("version")
+        def add_record(n,d,index,line,row,normalized_prompt=None,prompt_digest=None):
+            kind=ROLE.get(d["role"],d["role"])
+            split="holdout" if kind=="holdout" else ("eval" if kind=="evaluation" else "train")
+            case=row.get("id");prompt=row.get("instruction")
+            if not isinstance(case,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}",case) or case in seen or not isinstance(prompt,str) or not prompt.strip():fail("ORIGINAL_ID_OR_PROMPT")
+            seen.add(case)
+            if normalized_prompt is None:
+                normalized_prompt=" ".join(prompt.casefold().split())
+            p=prompt_digest if prompt_digest is not None else sha(normalized_prompt.encode())
+            if p in splits and splits[p]!=split:fail("ORIGINAL_EXACT_SPLIT_LEAK")
+            splits[p]=split
+            r={"schema_version":SCHEMA_VERSION,"learning_asset_id":f"original-v{version}:{case}","dataset_version":version,"case_id":case,"source_sha256":sha(line),"verification_state":"candidate","split":split,"example_group_id":"prompt:"+p,"rights":{"classification":"internal_only","external_transmission":"unknown","local_learning":"unknown","public_git_export":"denied"},"kb_search_eligible":False,"provenance":{"origin":"owner_original_upload","archive_sha256":expected_sha,"member":n,"line":index,"kind":kind,"prompt_sha256":p}}
+            if generic:r["provenance"].update(source_id=d["source_id"],source_file_sha256=d["sha256"],lineage_sha256=d["lineage_sha256"])
+            assert_isolated_storage_allowed(r);records.append(r)
+            # No callbacks before complete manifest and bundle validation.
+            # Only requested view types are retained, never evaluation labels.
+            if on_train_row is not None and split=="train":
+                pending_train.append((r,line))
+            if on_family_prompt is not None and kind in ("sft","recovery","evaluation"):
+                pending_family.append((r,normalized_prompt))
+            if on_dev_fingerprints is not None and split=="eval":
+                pending_dev.update(dev_label_fingerprints(row))
         if generic:
-            expected_manifest=_generic_manifest(manifest.get("version"),desc,members)
+            expected_manifest=_generic_manifest(version,desc,members,on_record=add_record)
             if manifest!=expected_manifest:fail("ORIGINAL_REBUILD_MISMATCH")
         else:
             for n,d in desc.items():
@@ -170,26 +204,16 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fi
             expected=_derive_members(originals)
             observed={**members,"dataset_manifest.json":manifest_raw}
             if expected!=observed:fail("ORIGINAL_REBUILD_MISMATCH")
-        records=[];seen=set();splits={}
-        version=manifest["version"]
-        for n,d in desc.items():
-            kind=ROLE.get(d["role"],d["role"])
-            if kind in {"sources","original_text"}:continue
-            split="holdout" if kind=="holdout" else ("eval" if kind=="evaluation" else "train")
-            for index,(line,row) in enumerate(rows(members[n]),1):
-                case=row.get("id");prompt=row.get("instruction")
-                if not isinstance(case,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}",case) or case in seen or not isinstance(prompt,str) or not prompt.strip():fail("ORIGINAL_ID_OR_PROMPT")
-                seen.add(case);normalized_prompt=" ".join(prompt.casefold().split());p=sha(normalized_prompt.encode())
-                if p in splits and splits[p]!=split:fail("ORIGINAL_EXACT_SPLIT_LEAK")
-                splits[p]=split
-                r={"schema_version":SCHEMA_VERSION,"learning_asset_id":f"original-v{version}:{case}","dataset_version":version,"case_id":case,"source_sha256":sha(line),"verification_state":"candidate","split":split,"example_group_id":"prompt:"+p,"rights":{"classification":"internal_only","external_transmission":"unknown","local_learning":"unknown","public_git_export":"denied"},"kb_search_eligible":False,"provenance":{"origin":"owner_original_upload","archive_sha256":expected_sha,"member":n,"line":index,"kind":kind,"prompt_sha256":p}}
-                if generic:r["provenance"].update(source_id=d["source_id"],source_file_sha256=d["sha256"],lineage_sha256=d["lineage_sha256"])
-                assert_isolated_storage_allowed(r);records.append(r)
-                if on_train_row is not None and split=="train":
-                    on_train_row(r,line)
-                if on_family_prompt is not None and kind in ("sft","recovery","evaluation"):
-                    on_family_prompt(r,normalized_prompt)
-                if on_dev_fingerprints is not None and split=="eval":
-                    on_dev_fingerprints(dev_label_fingerprints(row))
+            for n,d in desc.items():
+                kind=ROLE.get(d["role"],d["role"])
+                if kind in {"sources","original_text"}:continue
+                for index,(line,row) in enumerate(rows(members[n]),1):
+                    add_record(n,d,index,line,row)
         validate_learning_bundle(records,expected_dataset_version=version)
+        if on_train_row is not None:
+            for record,line in pending_train:on_train_row(record,line)
+        if on_family_prompt is not None:
+            for record,prompt in pending_family:on_family_prompt(record,prompt)
+        if on_dev_fingerprints is not None:
+            on_dev_fingerprints(pending_dev)
         return manifest,records

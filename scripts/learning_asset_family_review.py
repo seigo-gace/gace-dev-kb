@@ -240,7 +240,8 @@ def measure_family_screen(prompts, adjudicated_pairs, *, jaccard=.45, containmen
     features=[_shingles(p) for p in prompts]
     hits,pairs,skipped=_screen(features,jaccard=jaccard,containment=containment,shared_min=shared_min)
     found={(i,j) for i,j,_,_ in hits}
-    normalized=[" ".join(unicodedata.normalize("NFKC",p).casefold().split()) for p in prompts]
+    # Exact identity uses the same casefold/whitespace normalization as intake.
+    normalized=[" ".join(p.casefold().split()) for p in prompts]
     stats={"true_positive":0,"false_positive":0,"false_negative":0,"true_negative":0}
     for (i,j),duplicate in labels.items():
         hit=(i,j) in found or normalized[i]==normalized[j]
