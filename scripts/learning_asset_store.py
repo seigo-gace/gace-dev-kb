@@ -472,7 +472,11 @@ def _read_regular_bytes(path: Path, limit: int) -> bytes:
             fail("LEARNING_DATASET_SOURCE_UNSAFE")
 
     def identity(st):
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                getattr(st, "st_birthtime_ns", None))
+
+    def same_observation(st):
+        return identity(st) + (st.st_ctime_ns,)
 
     before = path.lstat()
     validate(before)
@@ -482,15 +486,20 @@ def _read_regular_bytes(path: Path, limit: int) -> bytes:
     with os.fdopen(fd, "rb") as handle:
         opened = os.fstat(handle.fileno())
         validate(opened)
-        if identity(opened) != identity(before):
+        # On Windows path stat can expose creation time as ctime while fd
+        # stat exposes metadata change time (CPython #157671). Compare
+        # identity across APIs; compare ctime only within the same API.
+        if (identity(opened) != identity(before) or
+                (os.name != "nt" and same_observation(opened) != same_observation(before))):
             fail("LEARNING_DATASET_SOURCE_CHANGED")
         raw = handle.read(opened.st_size + 1)
         after = os.fstat(handle.fileno())
         current = path.lstat()
         validate(after)
         validate(current)
-        if (len(raw) != opened.st_size or identity(after) != identity(opened)
-                or identity(current) != identity(opened)):
+        if (len(raw) != opened.st_size or
+                same_observation(after) != same_observation(opened) or
+                same_observation(current) != same_observation(before)):
             fail("LEARNING_DATASET_SOURCE_CHANGED")
     return raw
 

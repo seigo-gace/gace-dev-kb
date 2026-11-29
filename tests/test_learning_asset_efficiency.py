@@ -94,3 +94,25 @@ class EfficiencyTests(unittest.TestCase):
         self.assertEqual(reads,[4])
         with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_UNSAFE"):
             store._read_regular_bytes(path,2)
+
+    def test_regular_read_detects_growth_during_read(self):
+        import os
+        path=self.root/"changing.bin"
+        path.write_bytes(b"abc")
+        actual_fdopen=os.fdopen
+        class GrowDuringRead:
+            def __init__(self,fd,mode):
+                self.handle=actual_fdopen(fd,mode)
+            def __enter__(self):
+                return self
+            def __exit__(self,*exc):
+                self.handle.close()
+            def fileno(self):
+                return self.handle.fileno()
+            def read(self,n):
+                with path.open("ab") as writer:
+                    writer.write(b"x")
+                return self.handle.read(n)
+        with patch.object(store.os,"fdopen",side_effect=GrowDuringRead):
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_CHANGED"):
+                store._read_regular_bytes(path,32*1024*1024)
