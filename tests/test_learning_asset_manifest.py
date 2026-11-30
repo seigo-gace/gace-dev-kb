@@ -127,3 +127,57 @@ class ManifestIntakeTests(unittest.TestCase):
             with self.assertRaisesRegex(LearningAssetContractError,"EXCLUDED_LINEAGE_REVIEW_REQUIRED"):
                 store.register(self.root,path,store.sha(repacked))
             self.assertEqual(store.verify(self.root)["datasets"][0]["archive_sha256"],old)
+
+    def test_evaluation_layers_are_declared_not_independently_accepted(self):
+        p,h=self.write(rows={
+            "train.jsonl":("training_sft",[{"id":"t","instruction":"independent training task","context":"fixture"}]),
+            "dev.jsonl":("evaluation",[{"id":"d","instruction":"dev question","answer":"dev answer"}]),
+            "adopt.jsonl":("holdout",[{"id":"a","instruction":"adoption question","answer":"adoption answer private"}]),
+            "final.jsonl":("holdout",[{"id":"f","instruction":"final question","answer":"final answer private"}]),
+            "unknown.jsonl":("holdout",[{"id":"u","instruction":"unassigned holdout question"}])})
+        spec=json.loads(p.read_text())
+        for name,purpose in (("dev.jsonl","DEV"),("adopt.jsonl","ADOPTION"),("final.jsonl","FINAL")):
+            spec["files"][name].update(evaluation_purpose=purpose,evaluation_owner_ref="fixture-owner")
+        raw=json.dumps(spec).encode();p.write_bytes(raw)
+        store.register_original_manifest(self.root,p,store.sha(raw))
+        layers=store.audit_dataset_gate(self.root,"Qwen/Qwen3.5-4B")["evaluation_layers"]
+        for purpose in ("DEV","ADOPTION","FINAL","UNASSIGNED"):
+            self.assertEqual(layers[purpose]["candidate_count"],1)
+            self.assertFalse(layers[purpose]["owner_verified"])
+            self.assertIsNone(layers[purpose]["use_count"])
+            self.assertIsNone(layers[purpose]["independent_receipt_sha256"])
+        self.assertEqual(layers["UNASSIGNED"]["declared_owner_count"],0)
+        for aid in ("d","a","f","u"):
+            with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_ISOLATED"):
+                store.get_candidate(self.root,"original-v2027.1.83:"+aid,include_local_review_payload=True)
+        members={name:(self.inbox/name).read_bytes() for name in spec["files"]}
+        archive=intake.build_generic(spec["version"],spec["files"],members)
+        with patch.object(intake,"dev_label_fingerprints",wraps=intake.dev_label_fingerprints) as fingerprints:
+            intake.inspect(archive,store.sha(archive),on_dev_fingerprints=lambda x:None)
+            self.assertEqual(fingerprints.call_count,1)
+            self.assertEqual(fingerprints.call_args.args[0]["id"],"d")
+
+    def test_evaluation_layer_reuse_or_wrong_role_denied(self):
+        rows={"one.jsonl":("holdout",[{"id":"a","instruction":"same held out question"}]),
+              "two.jsonl":("holdout",[{"id":"f","instruction":"same held out question"}])}
+        p,h=self.write(rows=rows)
+        spec=json.loads(p.read_text())
+        for name,purpose in (("one.jsonl","ADOPTION"),("two.jsonl","FINAL")):
+            spec["files"][name].update(evaluation_purpose=purpose,evaluation_owner_ref="fixture-owner")
+        raw=json.dumps(spec).encode();p.write_bytes(raw)
+        with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_PURPOSE_LEAK"):
+            store.register_original_manifest(self.root,p,store.sha(raw))
+        spec["files"].pop("two.jsonl")
+        spec["files"]["one.jsonl"]["evaluation_purpose"]="DEV"
+        raw=json.dumps(spec).encode();p.write_bytes(raw)
+        with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_PURPOSE_INVALID"):
+            store.register_original_manifest(self.root,p,store.sha(raw))
+        spec["files"]["one.jsonl"]["evaluation_purpose"]="ADOPTION"
+        raw=json.dumps(spec).encode();p.write_bytes(raw)
+        store.register_original_manifest(self.root,p,store.sha(raw))
+        spec["version"]="2027.1.84"
+        spec["files"]["one.jsonl"]["evaluation_purpose"]="FINAL"
+        raw=json.dumps(spec).encode();p.write_bytes(raw)
+        with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_PURPOSE_CONFLICT"):
+            store.register_original_manifest(self.root,p,store.sha(raw))
+        self.assertEqual(len(store.verify(self.root)["datasets"]),1)

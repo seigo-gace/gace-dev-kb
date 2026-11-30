@@ -4,7 +4,7 @@ Candidate storage only; source claims are not verified by registration.
 """
 import io, json, re, stat, zipfile, hashlib
 from pathlib import Path, PurePosixPath
-from learning_asset_contract import SCHEMA_VERSION, assert_isolated_storage_allowed, validate_learning_bundle, LearningAssetContractError, dev_label_fingerprints
+from learning_asset_contract import SCHEMA_VERSION, assert_isolated_storage_allowed, validate_learning_bundle, LearningAssetContractError, dev_label_fingerprints, evaluation_purpose, ID_RE
 SCHEMA = "gace.kb.original-source-intake.v1"
 GENERIC_SCHEMA = "gace.kb.original-source-intake.v2"
 # Historical v1 manifest identity; do not change old archive bytes.
@@ -121,8 +121,15 @@ def _generic_manifest(version, descriptors, members, *, on_record=None):
     excluded=excluded_digests()
     for name,d in descriptors.items():
         safe_jsonl_name(name)
-        if not isinstance(d,dict) or set(d)!={"role","source_id","sha256","bytes","count","lineage_sha256"}:
+        required={"role","source_id","sha256","bytes","count","lineage_sha256"}
+        if not isinstance(d,dict) or set(d) not in (required,required|{"evaluation_purpose","evaluation_owner_ref"}):
             fail("ORIGINAL_MANIFEST_DESCRIPTOR")
+        if "evaluation_purpose" in d:
+            # Source declaration only, not owner authentication, evaluation
+            # execution, unseen status or permission to release the labels.
+            purpose=d["evaluation_purpose"];owner=d["evaluation_owner_ref"]
+            if purpose not in {"evaluation":("DEV",),"holdout":("ADOPTION","FINAL")}.get(d["role"],()) or not isinstance(owner,str) or not ID_RE.fullmatch(owner):
+                fail("ORIGINAL_EVALUATION_PURPOSE_INVALID")
         role=d["role"];source_id=d["source_id"];lineage=d["lineage_sha256"]
         if role not in {"training_sft","training_recovery","training_preference","evaluation","sources","holdout"}:
             fail("ORIGINAL_MANIFEST_ROLE")
@@ -181,7 +188,7 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fi
         if set(names)!=set(desc)|{"dataset_manifest.json"}:fail("ORIGINAL_MEMBER_SET")
         members={n:z.read(n) for n in desc}
         generic=manifest["schema"]==GENERIC_SCHEMA
-        records=[];seen=set();splits={}
+        records=[];seen=set();splits={};evaluation_groups={}
         pending_train=[];pending_family=[];pending_dev=set()
         version=manifest.get("version")
         def add_record(n,d,index,line,row,normalized_prompt=None,prompt_digest=None):
@@ -196,8 +203,17 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fi
             if p in splits and splits[p]!=split:fail("ORIGINAL_EXACT_SPLIT_LEAK")
             splits[p]=split
             r={"schema_version":SCHEMA_VERSION,"learning_asset_id":f"original-v{version}:{case}","dataset_version":version,"case_id":case,"source_sha256":sha(line),"verification_state":"candidate","split":split,"example_group_id":"prompt:"+p,"rights":{"classification":"internal_only","external_transmission":"unknown","local_learning":"unknown","public_git_export":"denied"},"kb_search_eligible":False,"provenance":{"origin":"owner_original_upload","archive_sha256":expected_sha,"member":n,"line":index,"kind":kind,"prompt_sha256":p}}
-            if generic:r["provenance"].update(source_id=d["source_id"],source_file_sha256=d["sha256"],lineage_sha256=d["lineage_sha256"])
-            assert_isolated_storage_allowed(r);records.append(r)
+            if generic:
+                r["provenance"].update(source_id=d["source_id"],source_file_sha256=d["sha256"],lineage_sha256=d["lineage_sha256"])
+                if "evaluation_purpose" in d:
+                    r["provenance"].update(evaluation_purpose=d["evaluation_purpose"],evaluation_owner_ref=d["evaluation_owner_ref"])
+            assert_isolated_storage_allowed(r)
+            purpose=evaluation_purpose(r)
+            if purpose is not None:
+                if p in evaluation_groups and evaluation_groups[p]!=purpose:
+                    fail("ORIGINAL_EVALUATION_PURPOSE_LEAK")
+                evaluation_groups[p]=purpose
+            records.append(r)
             # No callbacks before complete manifest and bundle validation.
             # Only requested view types are retained, never evaluation labels.
             if on_train_row is not None and split=="train":

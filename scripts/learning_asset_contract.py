@@ -206,6 +206,24 @@ def _validate_artifact_refs(record: dict[str, Any]) -> None:
             raise LearningAssetContractError("LEARNING_ASSET_ORIGIN_SHA_MISMATCH")
 
 
+def evaluation_purpose(record):
+    """Classify evaluation candidates, never accept an independent owner.
+
+    Existing eval rows may be reviewed as DEV candidates; historical holdout
+    rows without a declaration are unassigned, never presumed FINAL.
+    """
+    provenance=record.get("provenance") or {}
+    declared=provenance.get("evaluation_purpose")
+    owner=provenance.get("evaluation_owner_ref")
+    split=record.get("split")
+    if "evaluation_purpose" in provenance or "evaluation_owner_ref" in provenance:
+        allowed={"eval":("DEV",),"holdout":("ADOPTION","FINAL")}.get(split,())
+        if declared not in allowed or not isinstance(owner,str) or not ID_RE.fullmatch(owner):
+            raise LearningAssetContractError("LEARNING_EVALUATION_PURPOSE_INVALID")
+        return declared
+    return {"eval":"DEV","holdout":"UNASSIGNED"}.get(split)
+
+
 def validate_learning_asset_record(record: object) -> dict[str, Any]:
     """Structural / policy-shape validation only (not execution permission)."""
     if not isinstance(record, dict):
@@ -256,6 +274,7 @@ def validate_learning_asset_record(record: object) -> dict[str, Any]:
         for field in ("origin", "derived_from"):
             if field in prov and prov[field] in ("", None):
                 raise LearningAssetContractError(f"LEARNING_ASSET_PROVENANCE_{field.upper()}_EMPTY")
+    evaluation_purpose(record)
     derived_from = record.get("derived_from")
     if derived_from is not None:
         if not isinstance(derived_from, list) or not derived_from:

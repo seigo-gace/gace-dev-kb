@@ -23,7 +23,7 @@ from learning_asset_contract import (
     ID_RE, MAX_ORIGIN_BYTES, SCHEMA_VERSION, LearningAssetContractError,
     assert_isolated_storage_allowed, validate_learning_bundle,
     assert_local_learning_execution_allowed, rights_readback_binding,
-    REVIEW_LABEL_FIELDS, iter_review_text, normalize_review_text, dev_label_fingerprints,
+    REVIEW_LABEL_FIELDS, iter_review_text, normalize_review_text, dev_label_fingerprints, evaluation_purpose,
 )
 
 DATASET_NAME = "DebugAI Orchestration Distillation Dataset"
@@ -375,7 +375,7 @@ def _snapshot_candidate_groups(db, *, verified_records=None):
     else:
         records=sorted(verified_records,key=lambda r:r["learning_asset_id"])
     # Exact dedup is not independent semantic verification.
-    splits={}
+    splits={};purposes={}
     for r in records:
         keys=(("case",r["case_id"]),("scenario",r["example_group_id"]),
               ("source",r["source_sha256"]),("prompt",r["provenance"]["prompt_sha256"]))
@@ -383,6 +383,11 @@ def _snapshot_candidate_groups(db, *, verified_records=None):
             if key in splits and splits[key]!=r["split"]:
                 fail("LEARNING_SNAPSHOT_SPLIT_CONFLICT")
             splits[key]=r["split"]
+            purpose=evaluation_purpose(r)
+            if purpose is not None:
+                if key in purposes and purposes[key]!=purpose:
+                    fail("LEARNING_SNAPSHOT_EVALUATION_PURPOSE_CONFLICT")
+                purposes[key]=purpose
     train=[r for r in records if r["split"]=="train" and r["provenance"]["kind"] in ("sft","recovery")]
     parent=list(range(len(train)))
     def find(i):
@@ -412,7 +417,16 @@ def _snapshot_candidate_groups(db, *, verified_records=None):
         return len(selected), sha(_dump(selected).encode()) if selected else None
     eval_count, eval_digest=split_commitment("eval")
     holdout_count, holdout_digest=split_commitment("holdout")
+    layers={}
+    for purpose in ("DEV","ADOPTION","FINAL","UNASSIGNED"):
+        selected=[r for r in records if evaluation_purpose(r)==purpose]
+        layers[purpose]={"candidate_count":len(selected),
+                         "candidate_manifest_sha256":sha(_dump(selected).encode()) if selected else None,
+                         "declared_owner_count":len({r["provenance"]["evaluation_owner_ref"] for r in selected if "evaluation_owner_ref" in r["provenance"]}),
+                         "owner_verified":False,"access_history_verified":False,
+                         "use_count":None,"independent_receipt_sha256":None}
     return {"candidate_provenance_sha256":sha(_dump(records).encode()),
+            "evaluation_layers":layers,
             "evaluation_candidate_count":eval_count,
             "evaluation_candidate_sha256":eval_digest,
             "holdout_candidate_count":holdout_count,
@@ -579,6 +593,8 @@ def _register_raw(root,raw,expected_sha):
             # and split isolation. Cross-version queries are meaningful only
             # when historical asset rows actually exist.
             historical=db.execute("SELECT 1 FROM assets LIMIT 1").fetchone() is not None
+            # Only candidate metadata; prevent reuse across evaluation purposes
+            # even when both purposes have the same physical holdout split.
             excluded_sql=",".join("?" for _ in excluded)
             excluded_params=tuple(sorted(excluded))
             for r in records if historical else ():
@@ -589,6 +605,11 @@ def _register_raw(root,raw,expected_sha):
                     fail("LEARNING_STORE_EXCLUDED_LINEAGE_REVIEW_REQUIRED")
                 if db.execute("SELECT 1 FROM assets WHERE (case_id=? AND (group_id<>? OR split<>?)) OR (group_id=? AND split<>?) OR (origin_sha=? AND (case_id<>? OR split<>? OR group_id<>?)) OR (prompt_sha=? AND split<>?) LIMIT 1", (case,group,split,group,split,origin,case,split,group,prompt,split)).fetchone():
                     fail("LEARNING_STORE_CROSS_VERSION_CONFLICT")
+                purpose=evaluation_purpose(r)
+                if purpose is not None:
+                    for (old_metadata,) in db.execute("SELECT metadata FROM assets WHERE split=? AND (case_id=? OR group_id=? OR origin_sha=? OR prompt_sha=?)",(split,case,group,origin,prompt)):
+                        if evaluation_purpose(_json(old_metadata.encode()))!=purpose:
+                            fail("LEARNING_STORE_EVALUATION_PURPOSE_CONFLICT")
             db.execute("INSERT INTO datasets VALUES(?,?,?,?)", (version,digest,raw,_dump(manifest)))
             db.executemany("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?)", [(r["learning_asset_id"],version,r["case_id"],r["example_group_id"],r["split"],r["source_sha256"],r["provenance"]["prompt_sha256"],_dump(r)) for r in records])
             _validate_ledger(db, version, digest, raw, manifest, records)
