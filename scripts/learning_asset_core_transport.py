@@ -21,7 +21,7 @@ SCHEMA = "gace.kb.owner-transport/v1"
 MAX_FRAME = 16 * 1024 * 1024
 MAX_SOURCE = 1024 * 1024
 OPS = {
-    "probe": 0, "read_authorized_verified_batch": 1, "read_dev_holdout": 2,
+    "probe": 0, "prepare_formal_batch": 3, "read_authorized_verified_batch": 1, "read_dev_holdout": 2,
     "read_kb_consumption": 1, "record_kb_consumption": 2, "read_auto_coverage": 1,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row", "normalize_rows",

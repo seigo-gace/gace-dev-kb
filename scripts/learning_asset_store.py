@@ -973,6 +973,14 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
     if not all(callable(x) for x in (read_selection,read_rights,read_verified_row,
                                      normalize_rows,read_owner_consumption,read_independent_dev)):
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    def selected_batch(selection):
+        fields={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
+        if not isinstance(selection,dict) or set(selection)!=fields:
+            fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        return read_authorized_verified_batch(root,dataset_version=selection["dataset_version"],
+             asset_ids=selection["asset_ids"],target_model=selection["target_model"],
+             evaluation_snapshot_sha256=selection["evaluation_snapshot_sha256"],policy_revision=selection["policy_revision"],
+             read_rights=read_rights,read_verified_row=read_verified_row,normalize_rows=normalize_rows)
     def batch(job):
         fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
                 "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
@@ -983,10 +991,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if not isinstance(selected,dict) or set(selected)!=selection_fields or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         selection=_json(_dump(selected).encode())
-        value=read_authorized_verified_batch(root,dataset_version=selection["dataset_version"],
-             asset_ids=selection["asset_ids"],target_model=selection["target_model"],
-             evaluation_snapshot_sha256=selection["evaluation_snapshot_sha256"],policy_revision=selection["policy_revision"],
-             read_rights=read_rights,read_verified_row=read_verified_row,normalize_rows=normalize_rows)
+        value=selected_batch({k:v for k,v in selection.items() if k!="packet_digest"})
         if (value["dataset_digest"]!=job["dataset_digest"] or
             value["rights_receipt_sha256"]!=job["rights_receipt_sha256"] or read_selection(job)!=selection):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
@@ -1018,6 +1023,25 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         with closing(_connect(root)) as db:
             if _formal_snapshot(db,version)!=snapshot:fail("LEARNING_FORMAL_DEV_CHANGED")
         return rows
+    def prepare(version,target_model,dev_digest):
+        # The existing owner selects IDs, policy and evaluation snapshot.
+        # A request cannot supply rows, a grant, or its own digest of training.
+        _id(version)
+        if target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct"):
+            fail("LEARNING_FORMAL_TARGET_MODEL_INVALID")
+        if not isinstance(dev_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",dev_digest):
+            fail("LEARNING_FORMAL_DEV_BINDING")
+        request={"dataset_version":version,"target_model":target_model,"dev_holdout_digest":dev_digest}
+        raw=read_selection(_json(_dump(request).encode()))
+        selection=_json(_dump(raw).encode())
+        if (not isinstance(selection,dict) or selection.get("dataset_version")!=version
+                or selection.get("target_model")!=target_model):
+            fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        value=selected_batch(selection)
+        dev_rows=dev(version,dev_digest)
+        if read_selection(_json(_dump(request).encode()))!=selection:
+            fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        return {"batch":value,"dev_rows":dev_rows}
     def record(binding):
         record_bound_core_consumption(root,binding=binding,read_owner_consumption=read_owner_consumption)
         return read_bound_core_consumption_ack(root,binding=binding)
@@ -1045,7 +1069,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if _json(_dump(read_coverage_decision(need_digest)).encode())!=value or value["expires_at"]<=int(time.time()):
             fail("LEARNING_AUTO_COVERAGE_CHANGED")
         return value
-    return {"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
+    return {"prepare_formal_batch":prepare,"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
             "record_kb_consumption":record,"read_kb_consumption":read_ack,
             "read_auto_coverage":coverage}
 
