@@ -181,3 +181,31 @@ class ManifestIntakeTests(unittest.TestCase):
         with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_PURPOSE_CONFLICT"):
             store.register_original_manifest(self.root,p,store.sha(raw))
         self.assertEqual(len(store.verify(self.root)["datasets"]),1)
+
+    def test_rights_evidence_binds_source_claims_not_permissions(self):
+        rows={"train.jsonl":("training_sft",[
+            {"id":"t","instruction":"fixture task","context":"fixture","license":"MIT","provenance":"declared",
+             "source_urls":["https://example.invalid/a","https://example.invalid/b"],"expected_decision":"PRIVATE_ANSWER"}]),
+            "sources.jsonl":("sources",[
+             {"url":"https://example.invalid/a","license":"MIT","source_id":"a","verification":"declared"},
+             {"url":"https://example.invalid/a","license":"unknown","source_id":"b","verification":"unverified"}]),
+            "eval.jsonl":("evaluation",[{"id":"e","instruction":"different eval","answer":"PRIVATE_EVAL"}])}
+        p,h=self.write(rows=rows)
+        store.register_original_manifest(self.root,p,h)
+        aid="original-v2027.1.83:t"
+        with patch.object(store,"_audit_all",wraps=store._audit_all) as audit:
+            result=store.read_original_rights_evidence_batch(self.root,[aid],purpose="local_learning",target_model="Qwen/Qwen3.5-4B")
+            self.assertEqual(audit.call_count,1)
+        entry=result["entries"][0]
+        self.assertEqual(entry["binding"]["asset_id"],aid)
+        self.assertEqual(len(entry["source_references"]),2)
+        self.assertEqual(entry["unmatched_source_urls"],["https://example.invalid/b"])
+        self.assertFalse(entry["source_claims_complete"])
+        self.assertFalse(entry["rights_verified"])
+        self.assertFalse(result["execution_authorized"])
+        self.assertNotIn("PRIVATE_ANSWER",json.dumps(result))
+        self.assertNotIn("PRIVATE_EVAL",json.dumps(result))
+        self.assertEqual(result,store.read_original_rights_evidence_batch(self.root,[aid],purpose="local_learning",target_model="Qwen/Qwen3.5-4B"))
+        self.assertNotEqual(result["evidence_batch_sha256"],store.read_original_rights_evidence_batch(self.root,[aid],purpose="external_teacher_transmission",target_model="Qwen/Qwen3.5-4B",provider="deepseek/deepseek-v4.1-flash-1017")["evidence_batch_sha256"])
+        with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_ISOLATED"):
+            store.read_original_rights_evidence_batch(self.root,["original-v2027.1.83:e"],purpose="local_learning",target_model="Qwen/Qwen3.5-4B")

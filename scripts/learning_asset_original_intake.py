@@ -156,7 +156,7 @@ def _generic_manifest(version, descriptors, members, *, on_record=None):
                     fail("ORIGINAL_MANIFEST_REVIEW_FIELDS")
                 normalized=" ".join(row["instruction"].casefold().split())
                 prompt_digest=sha(normalized.encode());groups.add(prompt_digest)
-            if on_record is not None and kind not in {"sources","original_text"}:
+            if on_record is not None and kind!="original_text":
                 on_record(name,d,index,line,row,normalized,prompt_digest)
         if count!=d["count"]:
             fail("ORIGINAL_SOURCE_COUNT_MISMATCH")
@@ -172,7 +172,7 @@ def build_generic(version,descriptors,members):
             info=zipfile.ZipInfo(name);info.compress_type=zipfile.ZIP_DEFLATED;z.writestr(info,raw)
     return buf.getvalue()
 
-def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fingerprints=None):
+def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fingerprints=None,on_source_evidence=None):
     if not raw or len(raw)>32*1024*1024 or sha(raw)!=expected_sha: fail("ORIGINAL_ARCHIVE_HASH")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         infos=z.infolist();names=[i.filename for i in infos]
@@ -189,10 +189,19 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fi
         members={n:z.read(n) for n in desc}
         generic=manifest["schema"]==GENERIC_SCHEMA
         records=[];seen=set();splits={};evaluation_groups={}
-        pending_train=[];pending_family=[];pending_dev=set()
+        pending_train=[];pending_family=[];pending_dev=set();pending_sources=[]
         version=manifest.get("version")
         def add_record(n,d,index,line,row,normalized_prompt=None,prompt_digest=None):
             kind=ROLE.get(d["role"],d["role"])
+            if kind=="sources":
+                if on_source_evidence is not None:
+                    # Keep exact source claims and provenance, not learning labels.
+                    fields=("source_id","url","license","repo","version","provenance","verification","access_date")
+                    pending_sources.append({"dataset_version":version,"archive_sha256":expected_sha,
+                                            "member":n,"line":index,"source_line_sha256":sha(line),
+                                            "source_member_sha256":d["sha256"],
+                                            "claims":{key:row[key] for key in fields if key in row}})
+                return
             split="holdout" if kind=="holdout" else ("eval" if kind=="evaluation" else "train")
             case=row.get("id");prompt=row.get("instruction")
             if not isinstance(case,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,120}",case) or case in seen or not isinstance(prompt,str) or not prompt.strip():fail("ORIGINAL_ID_OR_PROMPT")
@@ -234,7 +243,7 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fi
             if expected!=observed:fail("ORIGINAL_REBUILD_MISMATCH")
             for n,d in desc.items():
                 kind=ROLE.get(d["role"],d["role"])
-                if kind in {"sources","original_text"}:continue
+                if kind=="original_text" or (kind=="sources" and on_source_evidence is None):continue
                 for index,(line,row) in enumerate(rows(members[n]),1):
                     add_record(n,d,index,line,row)
         validate_learning_bundle(records,expected_dataset_version=version)
@@ -244,4 +253,6 @@ def inspect(raw,expected_sha,*,on_train_row=None,on_family_prompt=None,on_dev_fi
             for record,prompt in pending_family:on_family_prompt(record,prompt)
         if on_dev_fingerprints is not None:
             on_dev_fingerprints(pending_dev)
+        if on_source_evidence is not None:
+            for evidence in pending_sources:on_source_evidence(evidence)
         return manifest,records

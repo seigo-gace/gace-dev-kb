@@ -192,7 +192,7 @@ def _inspect_audited_bundle(raw: bytes, expected_sha: str, *, on_train_row=None,
     return manifest, records
 
 
-def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=None, on_dev_fingerprints=None):
+def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=None, on_dev_fingerprints=None, on_source_evidence=None):
     from learning_asset_original_intake import SCHEMA, GENERIC_SCHEMA, inspect
     if len(raw) <= MAX_ORIGIN_BYTES and sha(raw) == expected_sha.lower():
         try:
@@ -201,7 +201,7 @@ def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=Non
                 if i.file_size <= 1024*1024:
                     manifest=_json(z.read(i))
                     if isinstance(manifest,dict) and manifest.get("schema") in (SCHEMA,GENERIC_SCHEMA):
-                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints)
+                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints,on_source_evidence=on_source_evidence)
         except (zipfile.BadZipFile,KeyError):
             pass
     return _inspect_audited_bundle(raw,expected_sha,on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints)
@@ -314,7 +314,7 @@ def _check_store_structure(db):
         fail("LEARNING_STORE_INTEGRITY_FAILED")
 
 
-def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None, on_family_prompt=None, on_dev_fingerprints=None):
+def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on_train_row=None, on_family_prompt=None, on_dev_fingerprints=None, on_source_evidence=None):
     """Audit all selected archives; reuse only exact bytes validated in this call.
 
     prevalidated is the private register operation's incoming inspected bundle,
@@ -328,13 +328,13 @@ def _audit_all(db, on_verified=None, *, active_only=False, prevalidated=None, on
         params=tuple(sorted(excluded_digests()))
         sql+=" WHERE archive_sha NOT IN ("+",".join("?" for _ in params)+")"
     for version, digest, raw, stored_manifest in db.execute(sql+" ORDER BY version",params):
-        if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None and on_family_prompt is None and on_dev_fingerprints is None:
+        if prevalidated is not None and (version, digest, raw) == prevalidated[:3] and on_train_row is None and on_family_prompt is None and on_dev_fingerprints is None and on_source_evidence is None:
             manifest, records = prevalidated[3:]
-        elif on_train_row is not None or on_family_prompt is not None or on_dev_fingerprints is not None:
+        elif on_train_row is not None or on_family_prompt is not None or on_dev_fingerprints is not None or on_source_evidence is not None:
             # Training rows or local family prompt features only. Holdout
             # payloads and evaluation answers are not passed to callbacks.
             # No result leaves the snapshot until archive and ledger checks pass.
-            manifest, records = inspect_bundle(raw, digest, on_train_row=on_train_row, on_family_prompt=on_family_prompt, on_dev_fingerprints=on_dev_fingerprints)
+            manifest, records = inspect_bundle(raw, digest, on_train_row=on_train_row, on_family_prompt=on_family_prompt, on_dev_fingerprints=on_dev_fingerprints, on_source_evidence=on_source_evidence)
         else:
             manifest, records = inspect_bundle(raw, digest)
         if manifest["version"] != version:
@@ -733,6 +733,67 @@ def _read_candidate_batch(root, asset_ids, *, include_local_review_payload=False
         output=[projector(row,aid) for row,aid in zip(rows,ids)]
         _check_dev_label_leak(output,fingerprints)
         return output
+    finally:
+        db.close()
+
+
+def read_original_rights_evidence_batch(root, asset_ids, *, purpose, target_model, provider=None):
+    """Read actual original source claims for the existing rights owner.
+
+    No permission is inferred from a declared license, a URL, or a candidate
+    provenance. This local evidence readback neither publishes labels nor
+    grants execution. All rows are verified in one SQLite read transaction.
+    """
+    if not isinstance(asset_ids,(list,tuple)) or not asset_ids:
+        fail("LEARNING_STORE_BATCH_IDS_INVALID")
+    ids=tuple(asset_ids)
+    for aid in ids:_id(aid)
+    if len(set(ids))!=len(ids):fail("LEARNING_STORE_BATCH_DUPLICATE_ID")
+    from learning_asset_original_intake import excluded_digests
+    db=_connect(root)
+    try:
+        db.execute("BEGIN")
+        exclusion=excluded_digests();requested=set(ids)
+        lines={};records={};sources={}
+        def capture(record,line):
+            aid=record["learning_asset_id"]
+            if aid in requested:lines[aid]=line
+        def collect(manifest,rows,digest):
+            records.update((r["learning_asset_id"],r) for r in rows if r["learning_asset_id"] in requested)
+        def collect_source(evidence):
+            url=evidence["claims"].get("url")
+            if isinstance(url,str) and url.strip():
+                sources.setdefault((evidence["dataset_version"],url),[]).append(evidence)
+        _audit_all(db,collect,active_only=True,on_train_row=capture,on_source_evidence=collect_source)
+        if excluded_digests()!=exclusion:fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
+        entries=[]
+        for aid in ids:
+            stored=_candidate_from_snapshot(db,aid,True,lines,records)
+            record=stored["metadata"];row=stored["local_review_only"]
+            if record["provenance"]["origin"]!="owner_original_upload" or record["provenance"]["kind"] not in ("sft","recovery"):
+                fail("LEARNING_RIGHTS_ORIGINAL_KIND_INVALID")
+            binding=rights_readback_binding(record,purpose=purpose,target_model=target_model,provider=provider)
+            raw_urls=row.get("source_urls")
+            urls=raw_urls if isinstance(raw_urls,list) and all(isinstance(u,str) and u.strip() for u in raw_urls) else None
+            matched=[];unmatched=[]
+            for url in dict.fromkeys(urls or []):
+                refs=sources.get((record["dataset_version"],url),[])
+                if refs:matched.extend(refs)
+                else:unmatched.append(url)
+            matched.sort(key=lambda r:(r["member"],r["line"],r["source_line_sha256"]))
+            body={"binding":binding,
+                  "original_claims":{key:row[key] for key in ("license","provenance","source_urls","verification_status") if key in row},
+                  "source_references":matched,"unmatched_source_urls":unmatched,
+                  "source_urls_valid":urls is not None,
+                  "source_claims_complete":all(key in row and row[key] not in (None,"") for key in ("license","provenance")) and urls is not None and not unmatched,
+                  "owner_authenticated":False,"rights_verified":False,
+                  "execution_authorized":False}
+            entries.append({**body,"evidence_sha256":sha(_dump(body).encode())})
+        body={"schema":"gace.kb.original-rights-evidence.v1","purpose":purpose,
+              "target_model":target_model,"provider":provider,"entries":entries,
+              "exclusion_policy_sha256":sha(_dump(sorted(exclusion)).encode()),
+              "owner_readback_connected":False,"execution_authorized":False}
+        return {**body,"evidence_batch_sha256":sha(_dump(body).encode())}
     finally:
         db.close()
 
