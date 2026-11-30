@@ -1,0 +1,202 @@
+"""Use the existing Windows SSH identity and Core training-owner socket.
+
+The ordinary search bridge stays read-only. The existing KB store owns all
+batch/snapshot/consumption operations, and the existing rights and independent
+verification readers remain mandatory. No new network receiver or credential.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import types
+
+from learning_asset_store import create_formal_owner_readers, fail
+
+SCHEMA = "gace.kb.owner-transport/v1"
+MAX_FRAME = 16 * 1024 * 1024
+MAX_SOURCE = 1024 * 1024
+OPS = {
+    "probe": 0, "read_authorized_verified_batch": 1, "read_dev_holdout": 2,
+    "read_kb_consumption": 1, "record_kb_consumption": 2, "read_auto_coverage": 1,
+}
+CALLBACKS = ("read_selection", "read_rights", "read_verified_row", "normalize_rows",
+             "read_independent_dev", "read_coverage_decision")
+
+
+def read_frame(stream, *, allow_eof=False):
+    raw = stream.readline(MAX_FRAME + 1)
+    if not raw and allow_eof:
+        return None
+    if not 0 < len(raw) <= MAX_FRAME or not raw.endswith(b"\n"):
+        fail("LEARNING_CORE_FRAME_INVALID")
+    try:
+        result = json.loads(raw)
+    except (ValueError, UnicodeError):
+        fail("LEARNING_CORE_FRAME_INVALID")
+    if not isinstance(result, dict):
+        fail("LEARNING_CORE_FRAME_INVALID")
+    return result
+
+
+def write_frame(stream, value):
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":"), allow_nan=False).encode() + b"\n"
+    if len(raw) > MAX_FRAME:
+        fail("LEARNING_CORE_FRAME_TOO_LARGE")
+    stream.write(raw)
+    stream.flush()
+
+
+def pinned_source(root, expected):
+    directory = Path(root) / "data" / "learning"
+    path = directory / "authority.py"
+    if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
+        fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    for p in (Path(root), directory.parent, directory, path):
+        st = p.lstat()
+        if p.is_symlink() or getattr(st, "st_file_attributes", 0) & 0x400:
+            fail("LEARNING_CORE_AUTHORITY_PATH_INVALID")
+        if p != path and not stat.S_ISDIR(st.st_mode):
+            fail("LEARNING_CORE_AUTHORITY_PATH_INVALID")
+        if os.name == "posix" and p in (directory, path) and (st.st_uid != os.geteuid() or st.st_mode & 0o077):
+            fail("LEARNING_CORE_AUTHORITY_PATH_INVALID")
+    if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_SOURCE:
+        fail("LEARNING_CORE_AUTHORITY_SOURCE_INVALID")
+    with path.open("rb") as f:
+        raw = f.read(MAX_SOURCE + 1)
+    if len(raw) > MAX_SOURCE or hashlib.sha256(raw).hexdigest() != expected:
+        fail("LEARNING_CORE_AUTHORITY_HASH_MISMATCH")
+    return path, raw
+
+
+def load_authority(root, expected):
+    path, raw = pinned_source(root, expected)
+    module = types.ModuleType("_gace_kb_formal_authority")
+    module.__file__ = str(path)
+    exec(compile(raw, str(path), "exec", dont_inherit=True), module.__dict__)
+    def pinned(name):
+        callback = getattr(module, name, None)
+        if not callable(callback):
+            fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+        def read(*args):
+            pinned_source(root, expected)
+            result = callback(*args)
+            pinned_source(root, expected)
+            return result
+        return read
+    return {name: pinned(name) for name in CALLBACKS}
+
+
+class CoreSession:
+    def __init__(self, root, authority=None):
+        self.receipt = None
+        self.readers = None
+        if authority is not None:
+            def read_core(binding):
+                if self.receipt is None or self.receipt.get("binding") != binding:
+                    fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+                return json.loads(json.dumps(self.receipt, allow_nan=False))
+            self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
+                                                       **authority)
+
+    def call(self, op, args):
+        if not isinstance(op, str) or op not in OPS or not isinstance(args, list) or len(args) != OPS[op]:
+            fail("LEARNING_CORE_OPERATION_INVALID")
+        if op == "probe":
+            return {"schema": SCHEMA,
+                    "state": "OWNER_READERS_CONFIGURED" if self.readers is not None else "OWNER_NOT_CONFIGURED",
+                    "operations": sorted(self.readers) if self.readers is not None else []}
+        if self.readers is None:
+            fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+        if op == "record_kb_consumption":
+            binding, receipt = args
+            if (not isinstance(binding, dict) or not isinstance(receipt, dict)
+                    or receipt.get("binding") != binding
+                    or receipt.get("stage") != "TRAINED"
+                    or receipt.get("schema") != "gace.ai-core.training-consumption/v1"):
+                fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+            # Receipt arrives only over the existing authenticated Core owner
+            # session. The KB store independently checks the complete receipt,
+            # snapshot, digest, model and idempotent consumption transaction.
+            self.receipt = receipt
+            try:
+                return self.readers[op](binding)
+            finally:
+                self.receipt = None
+        return self.readers[op](*args)
+
+    def serve(self, source, sink):
+        if read_frame(source) != {"schema": SCHEMA, "state": "READY"}:
+            fail("LEARNING_CORE_SESSION_NOT_READY")
+        while True:
+            request = read_frame(source, allow_eof=True)
+            if request is None:
+                return
+            ident = request.get("id")
+            if (set(request) != {"schema", "id", "op", "args"} or request.get("schema") != SCHEMA
+                    or not isinstance(ident, str) or not re.fullmatch("[a-f0-9]{32}", ident)):
+                fail("LEARNING_CORE_REQUEST_INVALID")
+            try:
+                result = self.call(request["op"], request["args"])
+                reply = {"schema": SCHEMA, "id": ident, "ok": True, "result": result}
+                # Validate serialization before writing anything to the stream.
+                json.dumps(reply, allow_nan=False)
+            except Exception:
+                reply = {"schema": SCHEMA, "id": ident, "ok": False, "error": "OWNER_DENIED"}
+            write_frame(sink, reply)
+
+
+def connect(root, *, authority_sha256=None, probe=False):
+    if os.name != "nt":
+        fail("LEARNING_CORE_WINDOWS_OWNER_REQUIRED")
+    if not probe and not authority_sha256:
+        fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    authority = None if authority_sha256 is None else load_authority(root, authority_sha256)
+    session = CoreSession(root, authority)
+    ssh = Path(os.environ["WINDIR"]) / "System32" / "OpenSSH" / "ssh.exe"
+    if not ssh.is_file():
+        fail("LEARNING_CORE_EXISTING_SSH_UNAVAILABLE")
+    # Exact existing SSH alias and fixed remote entrypoint. No caller supplied
+    # host, remote command, identity file, key, shell or data path.
+    command = ["docker", "exec", "-i", "ai-core-training-owner", "python3", "-B",
+               "-m", "runtime.training_kb_transport"]
+    if probe:
+        command.append("--probe")
+    process = subprocess.Popen([str(ssh), "-T", "-o", "BatchMode=yes",
+                                "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+                                "contabo", *command],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        session.serve(process.stdout, process.stdin)
+        process.stdin.close()
+        code = process.wait(timeout=20)
+        if code or not probe:
+            fail("LEARNING_CORE_SESSION_CLOSED" if not code else "LEARNING_CORE_TRANSPORT_FAILED")
+        return {"schema": SCHEMA, "probe": "PASS",
+                "owner_readers_configured": authority is not None}
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+        if not process.stdin.closed:
+            process.stdin.close()
+        process.stdout.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Existing KB owner to Core private SSH session")
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--authority-sha256")
+    parser.add_argument("--probe", action="store_true")
+    args = parser.parse_args()
+    value = connect(args.root, authority_sha256=args.authority_sha256, probe=args.probe)
+    print(json.dumps(value, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
