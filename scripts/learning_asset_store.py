@@ -17,6 +17,7 @@ import stat
 import sys
 import zipfile
 from pathlib import Path, PurePosixPath
+from contextlib import closing
 from typing import Any
 
 from learning_asset_contract import (
@@ -798,6 +799,104 @@ def read_original_rights_evidence_batch(root, asset_ids, *, purpose, target_mode
         db.close()
 
 
+def _formal_consumption_table(db):
+    db.execute("CREATE TABLE IF NOT EXISTS formal_training_consumptions("
+               "version TEXT PRIMARY KEY REFERENCES formal_training_snapshots(version), "
+               "model TEXT NOT NULL, run_id TEXT NOT NULL, dispatch_request_id TEXT UNIQUE NOT NULL, "
+               "consumption_digest TEXT UNIQUE NOT NULL, metadata TEXT NOT NULL, UNIQUE(model,run_id))")
+
+
+def _validate_formal_consumption(snapshot, value):
+    """Validate owner readback against the immutable KB snapshot, never issue it."""
+    hex64=lambda v:isinstance(v,str) and re.fullmatch(r"[a-f0-9]{64}",v) is not None
+    fields={"schema","stage","binding","owner_binding","trained_receipt_digest",
+            "trained_receipt_sha256","rights_receipt_sha256","consumption_digest"}
+    if not isinstance(value,dict) or set(value)!=fields or value["schema"]!="gace.ai-core.training-consumption/v1" or value["stage"]!="TRAINED":
+        fail("LEARNING_FORMAL_CONSUMPTION_INVALID")
+    if not all(hex64(value[k]) for k in ("trained_receipt_digest","trained_receipt_sha256","rights_receipt_sha256","consumption_digest")):
+        fail("LEARNING_FORMAL_CONSUMPTION_INVALID")
+    if sha(_dump({k:v for k,v in value.items() if k!="consumption_digest"}).encode())!=value["consumption_digest"]:
+        fail("LEARNING_FORMAL_CONSUMPTION_HASH")
+    binding=value["binding"];owner=value["owner_binding"]
+    if not isinstance(binding,dict) or set(binding)!={"run_id","model","checkpoint_revision","dataset_version","manifest_sha256","artifact_sha256"}:
+        fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+    if not isinstance(owner,dict) or set(owner)!={"run_id","writer_id","generation","binding_sha256","dispatch_request_id","dispatch_packet_digest","dataset_digest","holdout_digest","checkpoint_manifest_sha256"}:
+        fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+    for k in ("run_id","writer_id","dispatch_request_id"):_id(owner[k])
+    if (binding["run_id"]!=owner["run_id"] or binding["model"]!=snapshot["target_model"]
+            or binding["dataset_version"]!=snapshot["dataset_version"]
+            or owner["dataset_digest"]!=snapshot["dataset_digest"]
+            or value["rights_receipt_sha256"]!=snapshot["rights_receipt_sha256"]
+            or not isinstance(binding["checkpoint_revision"],str) or not binding["checkpoint_revision"]
+            or type(owner["generation"]) is not int or owner["generation"]<=0
+            or not all(hex64(binding[k]) for k in ("manifest_sha256","artifact_sha256"))
+            or not all(hex64(owner[k]) for k in ("binding_sha256","dispatch_packet_digest","dataset_digest","holdout_digest","checkpoint_manifest_sha256"))):
+        fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+
+
+def _formal_snapshot(db, version):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_snapshots'").fetchone():
+        fail("LEARNING_FORMAL_SNAPSHOT_MISSING")
+    row=db.execute("SELECT snapshot_sha,metadata FROM formal_training_snapshots WHERE version=?",(version,)).fetchone()
+    if row is None:fail("LEARNING_FORMAL_SNAPSHOT_MISSING")
+    if sha(row[1].encode())!=row[0]:fail("LEARNING_FORMAL_SNAPSHOT_HASH")
+    value=_json(row[1].encode())
+    if not isinstance(value,dict) or value.get("dataset_version")!=version:
+        fail("LEARNING_FORMAL_SNAPSHOT_CONFLICT")
+    return value
+
+
+def record_formal_training_consumption(root: Path, *, dataset_version, read_core_consumption):
+    """Record the actual Core TRAINED result once; no training or adoption effect.
+
+    The installed, authenticated Core owner readback must supply the receipt;
+    there is no caller JSON/CLI receipt ingestion or self-issued PASS.
+    """
+    _id(dataset_version)
+    if not callable(read_core_consumption):fail("LEARNING_FORMAL_CONSUMPTION_OWNER_REQUIRED")
+    _db_path(root,False)
+    with closing(_connect(root)) as db:
+        snapshot=_formal_snapshot(db,dataset_version)
+    value=read_core_consumption(dataset_version,snapshot["dataset_digest"])
+    _validate_formal_consumption(snapshot,value)
+    raw=_dump(value)
+    db=_connect(root,create=True)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if _formal_snapshot(db,dataset_version)!=snapshot:fail("LEARNING_FORMAL_SNAPSHOT_CONFLICT")
+        _formal_consumption_table(db)
+        old=db.execute("SELECT consumption_digest,metadata FROM formal_training_consumptions WHERE version=?",(dataset_version,)).fetchone()
+        expected=(value["consumption_digest"],raw)
+        if old is not None:
+            if old!=expected:fail("LEARNING_FORMAL_CONSUMPTION_CONFLICT")
+        else:
+            try:
+                db.execute("INSERT INTO formal_training_consumptions(version,model,run_id,dispatch_request_id,consumption_digest,metadata) VALUES(?,?,?,?,?,?)",
+                           (dataset_version,value["binding"]["model"],value["binding"]["run_id"],
+                            value["owner_binding"]["dispatch_request_id"],*expected))
+            except sqlite3.IntegrityError as exc:
+                raise LearningAssetContractError("LEARNING_FORMAL_CONSUMPTION_REPLAY") from exc
+        db.commit()
+        return _json(raw.encode())
+    finally:
+        db.close()
+
+
+def read_formal_training_consumption(root: Path, dataset_version):
+    _id(dataset_version)
+    db=_connect(root)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_consumptions'").fetchone():return None
+        row=db.execute("SELECT consumption_digest,metadata FROM formal_training_consumptions WHERE version=?",(dataset_version,)).fetchone()
+        if row is None:return None
+        value=_json(row[1].encode())
+        _validate_formal_consumption(_formal_snapshot(db,dataset_version),value)
+        if value["consumption_digest"]!=row[0]:fail("LEARNING_FORMAL_CONSUMPTION_HASH")
+        return value
+    finally:
+        db.close()
+
+
 def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,
                                    evaluation_snapshot_sha256, policy_revision,
                                    read_rights, read_verified_row, normalize_rows):
@@ -831,6 +930,8 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
     db=_connect(root,create=True)
     try:
         db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_consumptions'").fetchone() and db.execute("SELECT 1 FROM formal_training_consumptions WHERE version=?",(dataset_version,)).fetchone():
+            fail("LEARNING_FORMAL_BATCH_ALREADY_CONSUMED")
         exclusion=excluded_digests();wanted=set(ids)
         records={};lines={};all_records=[];fingerprints=set()
         def collect(manifest,rows,digest):
