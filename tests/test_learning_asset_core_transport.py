@@ -52,6 +52,25 @@ class CoreTransportTests(unittest.TestCase):
         self.assertEqual(transport.read_frame(sink)["result"],[["case","digest",[],{}]])
         self.assertIsNone(session.normalizer)
 
+    def test_supervisor_reconnects_without_replaying_requests(self):
+        from unittest.mock import Mock
+        attempts=Mock(side_effect=[LearningAssetContractError("LEARNING_CORE_TRANSPORT_FAILED"),
+                                   LearningAssetContractError("LEARNING_CORE_SESSION_CLOSED"),
+                                   LearningAssetContractError("LEARNING_CORE_AUTHORITY_HASH_MISMATCH")])
+        sleeps=[]
+        with self.assertRaisesRegex(LearningAssetContractError,"AUTHORITY_HASH_MISMATCH"):
+            transport.supervise(pathlib.Path("."),"a"*64,connect_once=attempts,
+                                sleep=sleeps.append,clock=lambda:0)
+        self.assertEqual(sleeps,[2,4])
+        self.assertEqual(attempts.call_count,3)
+        for call in attempts.call_args_list:
+            self.assertEqual(call.args,(pathlib.Path("."),))
+            self.assertEqual(call.kwargs,{"authority_sha256":"a"*64})
+
+    def test_eof_before_ready_is_reconnectable(self):
+        with self.assertRaisesRegex(LearningAssetContractError,"SESSION_NOT_READY"):
+            transport.CoreSession(pathlib.Path(".")).serve(io.BytesIO(),io.BytesIO())
+
     def test_frame_roundtrip_and_denial(self):
         source=io.BytesIO()
         transport.write_frame(source,{"schema":transport.SCHEMA,"state":"READY"})

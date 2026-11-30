@@ -13,7 +13,10 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import types
+
+from learning_asset_contract import LearningAssetContractError
 
 from learning_asset_store import create_formal_owner_readers, fail
 
@@ -139,8 +142,9 @@ class CoreSession:
         return self.readers[op](*args)
 
     def serve(self, source, sink):
-        if read_frame(source) != {"schema": SCHEMA, "state": "READY"}:
+        if read_frame(source, allow_eof=True) != {"schema": SCHEMA, "state": "READY"}:
             fail("LEARNING_CORE_SESSION_NOT_READY")
+        print(json.dumps({"event":"KB_SESSION_READY"},sort_keys=True),file=sys.stderr,flush=True)
         while True:
             request = read_frame(source, allow_eof=True)
             if request is None:
@@ -169,7 +173,11 @@ class CoreSession:
                 reply = {"schema": SCHEMA, "id": ident, "ok": True, "result": result}
                 # Validate serialization before writing anything to the stream.
                 json.dumps(reply, allow_nan=False)
-            except Exception:
+            except Exception as exc:
+                # Keep only stable diagnostic codes, never row content or credentials.
+                code=str(exc) if isinstance(exc, LearningAssetContractError) else type(exc).__name__
+                if not re.fullmatch(r"[A-Za-z0-9_]{1,100}",code):code="OWNER_DENIED"
+                print(json.dumps({"event":"KB_OWNER_DENIED","operation":request["op"],"code":code},sort_keys=True),file=sys.stderr,flush=True)
                 reply = {"schema": SCHEMA, "id": ident, "ok": False, "error": "OWNER_DENIED"}
             finally:
                 self.normalizer = None
@@ -194,6 +202,7 @@ def connect(root, *, authority_sha256=None, probe=False):
         command.append("--probe")
     process = subprocess.Popen([str(ssh), "-T", "-o", "BatchMode=yes",
                                 "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+                                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                                 "contabo", *command],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
@@ -201,6 +210,7 @@ def connect(root, *, authority_sha256=None, probe=False):
         process.stdin.close()
         code = process.wait(timeout=20)
         if code or not probe:
+            print(json.dumps({"event":"KB_SESSION_EXIT","ssh_exit_code":code},sort_keys=True),file=sys.stderr,flush=True)
             fail("LEARNING_CORE_SESSION_CLOSED" if not code else "LEARNING_CORE_TRANSPORT_FAILED")
         return {"schema": SCHEMA, "probe": "PASS",
                 "owner_readers_configured": authority is not None}
@@ -213,12 +223,48 @@ def connect(root, *, authority_sha256=None, probe=False):
         process.stdout.close()
 
 
+RECONNECT_CODES = {"LEARNING_CORE_SESSION_CLOSED", "LEARNING_CORE_TRANSPORT_FAILED",
+                   "LEARNING_CORE_SESSION_NOT_READY", "LEARNING_CORE_FRAME_INVALID"}
+
+
+def supervise(root, authority_sha256, *, connect_once=connect, sleep=time.sleep, clock=time.monotonic):
+    """Reconnect a transport only. Never replay an RPC or issue a new job.
+    Each connection reloads the pinned authority. A changed authority or
+    owner configuration error is terminal, not a reason to keep retrying.
+    """
+    if not authority_sha256:
+        fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    delay = 2
+    while True:
+        started = clock()
+        try:
+            connect_once(root, authority_sha256=authority_sha256)
+            fail("LEARNING_CORE_SESSION_CLOSED")
+        except LearningAssetContractError as exc:
+            if str(exc) not in RECONNECT_CODES:
+                raise
+            code = str(exc)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            code = type(exc).__name__
+        if clock() - started >= 60:
+            delay = 2
+        print(json.dumps({"event":"KB_SESSION_RECONNECT","code":code,"delay_seconds":delay},
+                         sort_keys=True),file=sys.stderr,flush=True)
+        sleep(delay)
+        delay = min(delay*2,30)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Existing KB owner to Core private SSH session")
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--authority-sha256")
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--supervise", action="store_true")
     args = parser.parse_args()
+    if args.supervise:
+        if args.probe:fail("LEARNING_CORE_OPERATION_INVALID")
+        supervise(args.root,args.authority_sha256)
+        return
     value = connect(args.root, authority_sha256=args.authority_sha256, probe=args.probe)
     print(json.dumps(value, sort_keys=True))
 
