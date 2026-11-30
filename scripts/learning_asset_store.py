@@ -798,6 +798,143 @@ def read_original_rights_evidence_batch(root, asset_ids, *, purpose, target_mode
         db.close()
 
 
+def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,
+                                   evaluation_snapshot_sha256, policy_revision,
+                                   read_rights, read_verified_row, normalize_rows):
+    """Private owner-side reader for Core's existing formal worker contract.
+
+    Callbacks must be composed by the existing authenticated rights and
+    independent verification owners and the pinned Core trainer adapter.
+    This function is not a public endpoint, rights issuer, or verifier.
+    Caller dictionaries, registration flags and teacher assertions alone
+    cannot supply a batch. No evaluation payload is returned.
+    """
+    import time
+    from learning_asset_contract import validate_rights_readback_shape
+    from learning_asset_original_intake import excluded_digests
+    if not all(callable(x) for x in (read_rights, read_verified_row, normalize_rows)):
+        fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    _id(dataset_version)
+    _id(policy_revision)
+    if target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct"):
+        fail("LEARNING_FORMAL_TARGET_MODEL_INVALID")
+    if not isinstance(evaluation_snapshot_sha256,str) or not re.fullmatch(r"[a-f0-9]{64}",evaluation_snapshot_sha256):
+        fail("LEARNING_FORMAL_EVALUATION_SNAPSHOT_INVALID")
+    if not isinstance(asset_ids,(list,tuple)) or not asset_ids:
+        fail("LEARNING_STORE_BATCH_IDS_INVALID")
+    ids=tuple(asset_ids)
+    for aid in ids:_id(aid)
+    if len(set(ids))!=len(ids):fail("LEARNING_STORE_BATCH_DUPLICATE_ID")
+    # Existing database only. The snapshot and consumption metadata are
+    # derived state; the original archives and asset rows are untouched.
+    _db_path(root,False)
+    db=_connect(root,create=True)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        exclusion=excluded_digests();wanted=set(ids)
+        records={};lines={};all_records=[];fingerprints=set()
+        def collect(manifest,rows,digest):
+            all_records.extend(rows)
+            records.update((r["learning_asset_id"],r) for r in rows if r["learning_asset_id"] in wanted)
+        def capture(record,line):
+            aid=record["learning_asset_id"]
+            if aid in wanted:lines[aid]=line
+        _audit_all(db,collect,active_only=True,on_train_row=capture,on_dev_fingerprints=fingerprints.update)
+        _snapshot_candidate_groups(db,verified_records=all_records)
+        rows=[];rights=[];proofs=[];identities=set();families=set()
+        for aid in ids:
+            stored=_candidate_from_snapshot(db,aid,True,lines,records)
+            record=stored["metadata"]
+            review=_project_original_review(stored,aid)
+            binding=rights_readback_binding(record,purpose="local_learning",target_model=target_model)
+            identity=(record["case_id"],record["example_group_id"],record["source_sha256"])
+            for key,value in zip(("case","group","source"),identity):
+                if (key,value) in identities:fail("LEARNING_FORMAL_DUPLICATE_SELECTION")
+                identities.add((key,value))
+            decision=read_rights(binding)
+            validate_rights_readback_shape(record,decision,purpose="local_learning",
+                                           target_model=target_model,now=int(time.time()))
+            decision=_json(_dump(decision).encode())
+            # The independent owner supplies the complete verified trainer
+            # row, not an expected-answer field copied from an original.
+            context={"source_binding":binding,"review_sha256":review["review_sha256"],
+                     "dataset_version":dataset_version,"policy_revision":policy_revision,
+                     "evaluation_snapshot_sha256":evaluation_snapshot_sha256,
+                     "rights_decision_ref":decision["receipt_id"]}
+            result=read_verified_row(context,review)
+            if not isinstance(result,dict) or set(result)!={"row","receipt"}:
+                fail("LEARNING_FORMAL_VERIFICATION_NOT_CONNECTED")
+            row=result["row"];proof=result["receipt"]
+            if not isinstance(row,dict) or not isinstance(proof,dict):
+                fail("LEARNING_FORMAL_VERIFICATION_INVALID")
+            required={"schema","binding","owner_id","family_id","example_digest","evidence_sha256","decision","receipt_sha256"}
+            if set(proof)!=required or proof["schema"]!="gace.kb.independent-training-readback.v1" or proof["binding"]!=context or proof["decision"]!="PASS":
+                fail("LEARNING_FORMAL_VERIFICATION_INVALID")
+            for key in ("owner_id","family_id"):_id(proof[key])
+            if proof["owner_id"] in ("self","anonymous","teacher_model",target_model, "deepseek"):
+                fail("LEARNING_FORMAL_VERIFIER_NOT_INDEPENDENT")
+            for key in ("example_digest","evidence_sha256","receipt_sha256"):
+                if not isinstance(proof[key],str) or not re.fullmatch(r"[a-f0-9]{64}",proof[key]):
+                    fail("LEARNING_FORMAL_VERIFICATION_INVALID")
+            if sha(_dump({k:v for k,v in proof.items() if k!="receipt_sha256"}).encode())!=proof["receipt_sha256"]:
+                fail("LEARNING_FORMAL_VERIFICATION_HASH")
+            if proof["family_id"] in families:fail("LEARNING_FORMAL_DUPLICATE_FAMILY")
+            families.add(proof["family_id"])
+            expected={"schema":"debugai.teacher-training-candidate/v2","source_asset_id":aid,
+                      "source_sha256":record["source_sha256"],"case_id":record["case_id"],
+                      "scenario_group":record["example_group_id"],"dataset_version":dataset_version,
+                      "student_model":target_model,"dataset_split":record["provenance"]["kind"],
+                      "rights_decision_ref":decision["receipt_id"],"verifier_digest":proof["evidence_sha256"],
+                      "example_digest":proof["example_digest"]}
+            if any(row.get(k)!=v for k,v in expected.items()):
+                fail("LEARNING_FORMAL_TRAINER_BINDING_MISMATCH")
+            if sha(_dump({k:v for k,v in row.items() if k!="example_digest"}).encode())!=row["example_digest"]:
+                fail("LEARNING_FORMAL_TRAINER_HASH")
+            if row.get("teacher_model") is None and ("teacher_model" not in row or row.get("provenance")!="local_independently_verified"):
+                fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
+            if row.get("teacher_model") is not None and row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017":
+                fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
+            _check_dev_label_leak(row.get("messages",[]),fingerprints)
+            rows.append(_json(_dump(row).encode()));rights.append(decision);proofs.append(_json(_dump(proof).encode()))
+        # The pinned existing Core adapter computes its own canonical
+        # normalized examples. Core also independently recomputes this digest
+        # before allocation and immediately before running the optimizer.
+        normalized=normalize_rows(_json(_dump(rows).encode()),target_model)
+        if not isinstance(normalized,list) or len(normalized)!=len(rows):
+            fail("LEARNING_FORMAL_NORMALIZER_INVALID")
+        for item,row in zip(normalized,rows):
+            if not isinstance(item,(list,tuple)) or len(item)!=4 or item[0]!=row["case_id"] or item[1]!=row["example_digest"] or item[2]!=row["messages"]:
+                fail("LEARNING_FORMAL_NORMALIZER_BINDING")
+        if excluded_digests()!=exclusion:fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
+        # Re-read grants after verification; a revocation or changed receipt
+        # is not masked by a previously successful snapshot.
+        for decision in rights:
+            current=read_rights(decision["binding"])
+            if current!=decision:fail("LEARNING_FORMAL_RIGHTS_CHANGED")
+            validate_rights_readback_shape(records[decision["binding"]["asset_id"]],current,
+                purpose="local_learning",target_model=target_model,now=int(time.time()))
+        body={"dataset_version":dataset_version,"dataset_digest":sha(_dump(normalized).encode()),
+              "rights_receipt_sha256":sha(_dump(rights).encode()),"rows":rows}
+        snapshot={"dataset_version":dataset_version,"asset_ids":list(ids),"target_model":target_model,
+                  "evaluation_snapshot_sha256":evaluation_snapshot_sha256,"policy_revision":policy_revision,
+                  "dataset_digest":body["dataset_digest"],"rights_receipt_sha256":body["rights_receipt_sha256"],
+                  "verification_receipts":[p["receipt_sha256"] for p in proofs],
+                  "row_digests":[r["example_digest"] for r in rows],
+                  "exclusion_policy_sha256":sha(_dump(sorted(exclusion)).encode())}
+        raw=_dump(snapshot)
+        db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY, snapshot_sha TEXT NOT NULL, metadata TEXT NOT NULL)")
+        prior=db.execute("SELECT snapshot_sha,metadata FROM formal_training_snapshots WHERE version=?",(dataset_version,)).fetchone()
+        expected=(sha(raw.encode()),raw)
+        if prior is None:
+            db.execute("INSERT INTO formal_training_snapshots(version,snapshot_sha,metadata) VALUES(?,?,?)",(dataset_version,*expected))
+        elif prior!=expected:
+            fail("LEARNING_FORMAL_SNAPSHOT_CONFLICT")
+        db.commit()
+        return body
+    finally:
+        db.close()
+
+
 def get_candidate(root: Path, asset_id: str, *, include_local_review_payload=False):
     """Local candidate readback. Evaluation records are never returned by this entrypoint."""
     return get_candidate_batch(root, [asset_id], include_local_review_payload=include_local_review_payload)[0]

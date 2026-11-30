@@ -209,3 +209,64 @@ class ManifestIntakeTests(unittest.TestCase):
         self.assertNotEqual(result["evidence_batch_sha256"],store.read_original_rights_evidence_batch(self.root,[aid],purpose="external_teacher_transmission",target_model="Qwen/Qwen3.5-4B",provider="deepseek/deepseek-v4.1-flash-1017")["evidence_batch_sha256"])
         with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_ISOLATED"):
             store.read_original_rights_evidence_batch(self.root,["original-v2027.1.83:e"],purpose="local_learning",target_model="Qwen/Qwen3.5-4B")
+
+
+    def test_formal_reader_binds_source_rights_independent_row_and_snapshot(self):
+        import time
+        p,h=self.write()
+        store.register_original_manifest(self.root,p,h)
+        ids=["original-v2027.1.83:new-1","original-v2027.1.83:new-2"]
+        model="Qwen/Qwen3.5-4B"
+        def digest(value):return store.sha(store._dump(value).encode())
+        now=int(time.time())
+        rights_calls=[]
+        def rights(binding):
+            rights_calls.append(binding["asset_id"])
+            return {"schema":"gace.rights-confirmation.v1","binding":binding,
+                    "receipt_id":"test-"+binding["asset_id"],"owner_id":"fixture-rights-owner",
+                    "evidence_sha256":digest(binding),"issued_at":now-1,"expires_at":now+600,
+                    "revocation_state":"not_revoked","decision":"allowed"}
+        def verified(context,review):
+            b=context["source_binding"]
+            messages=[{"role":"system","content":"fixture"},{"role":"user","content":review["review_input"]["instruction"]},
+                      {"role":"assistant","content":"independently accepted fixture response"}]
+            evidence=digest({"fixture":b["asset_id"]})
+            row={"schema":"debugai.teacher-training-candidate/v2","source_asset_id":b["asset_id"],
+                 "source_sha256":b["asset_sha256"],"case_id":review["case_id"],"scenario_group":b["scenario_group"],
+                 "dataset_version":context["dataset_version"],"student_model":b["target_model"],"dataset_split":"sft",
+                 "rights_decision_ref":context["rights_decision_ref"],"verifier_digest":evidence,
+                 "teacher_model":None,"provenance":"local_independently_verified","messages":messages}
+            row["example_digest"]=digest(row)
+            proof={"schema":"gace.kb.independent-training-readback.v1","binding":context,"owner_id":"fixture-independent-owner",
+                   "family_id":"family-"+review["case_id"],"example_digest":row["example_digest"],
+                   "evidence_sha256":evidence,"decision":"PASS"}
+            proof["receipt_sha256"]=digest(proof)
+            return {"row":row,"receipt":proof}
+        def normalize(rows,target):
+            self.assertEqual(target,model)
+            return [(r["case_id"],r["example_digest"],r["messages"],{"targets":[2]}) for r in rows]
+        args={"dataset_version":"test-formal-v1","asset_ids":ids,"target_model":model,
+              "evaluation_snapshot_sha256":digest("fixture-DEV"),"policy_revision":"fixture-v1",
+              "read_rights":rights,"read_verified_row":verified,"normalize_rows":normalize}
+        with patch.object(store,"_audit_all",wraps=store._audit_all) as audit:
+            result=store.read_authorized_verified_batch(self.root,**args)
+            self.assertEqual(audit.call_count,1)
+        self.assertEqual(set(result),{"dataset_version","dataset_digest","rights_receipt_sha256","rows"})
+        self.assertEqual(len(result["rows"]),2)
+        self.assertEqual(rights_calls,ids+ids)
+        self.assertEqual(result,store.read_authorized_verified_batch(self.root,**args))
+        with self.assertRaisesRegex(LearningAssetContractError,"SNAPSHOT_CONFLICT"):
+            store.read_authorized_verified_batch(self.root,**dict(args,asset_ids=list(reversed(ids))))
+        with self.assertRaisesRegex(LearningAssetContractError,"OWNER_NOT_CONNECTED"):
+            store.read_authorized_verified_batch(self.root,**dict(args,read_rights=None))
+        with self.assertRaisesRegex(LearningAssetContractError,"RECEIPT_DENIED"):
+            store.read_authorized_verified_batch(self.root,**dict(args,read_rights=lambda b:dict(rights(b),revocation_state="revoked")))
+        with self.assertRaisesRegex(LearningAssetContractError,"EVALUATION_ISOLATED"):
+            store.read_authorized_verified_batch(self.root,**dict(args,asset_ids=["original-v2027.1.83:eval-new"]))
+        with self.assertRaisesRegex(LearningAssetContractError,"TRAINER_BINDING_MISMATCH"):
+            def bad(context,review):
+                result=verified(context,review)
+                result["row"]["source_sha256"]="0"*64
+                return result
+            store.read_authorized_verified_batch(self.root,**dict(args,read_verified_row=bad))
+        self.assertEqual(store.audit_dataset_gate(self.root,model)["admitted_count"],0)
