@@ -826,6 +826,7 @@ def _validate_formal_consumption(snapshot, value):
     if (binding["run_id"]!=owner["run_id"] or binding["model"]!=snapshot["target_model"]
             or binding["dataset_version"]!=snapshot["dataset_version"]
             or owner["dataset_digest"]!=snapshot["dataset_digest"]
+            or ("dev_holdout_digest" in snapshot and owner["holdout_digest"]!=snapshot["dev_holdout_digest"])
             or value["rights_receipt_sha256"]!=snapshot["rights_receipt_sha256"]
             or not isinstance(binding["checkpoint_revision"],str) or not binding["checkpoint_revision"]
             or type(owner["generation"]) is not int or owner["generation"]<=0
@@ -973,14 +974,15 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
     if not all(callable(x) for x in (read_selection,read_rights,read_verified_row,
                                      normalize_rows,read_owner_consumption,read_independent_dev)):
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
-    def selected_batch(selection):
+    def selected_batch(selection, dev_digest):
         fields={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
         if not isinstance(selection,dict) or set(selection)!=fields:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         return read_authorized_verified_batch(root,dataset_version=selection["dataset_version"],
              asset_ids=selection["asset_ids"],target_model=selection["target_model"],
              evaluation_snapshot_sha256=selection["evaluation_snapshot_sha256"],policy_revision=selection["policy_revision"],
-             read_rights=read_rights,read_verified_row=read_verified_row,normalize_rows=normalize_rows)
+             read_rights=read_rights,read_verified_row=read_verified_row,normalize_rows=normalize_rows,
+             dev_holdout_digest=dev_digest)
     def batch(job):
         fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
                 "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
@@ -991,23 +993,23 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if not isinstance(selected,dict) or set(selected)!=selection_fields or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         selection=_json(_dump(selected).encode())
-        value=selected_batch({k:v for k,v in selection.items() if k!="packet_digest"})
+        dev(job["dataset_version"],job["dev_holdout_digest"])
+        value=selected_batch({k:v for k,v in selection.items() if k!="packet_digest"},job["dev_holdout_digest"])
         if (value["dataset_digest"]!=job["dataset_digest"] or
             value["rights_receipt_sha256"]!=job["rights_receipt_sha256"] or read_selection(job)!=selection):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        dev(job["dataset_version"],job["dev_holdout_digest"])
         return value
-    def dev(version,expected_digest):
+    def read_dev_rows(version,expected_digest,evaluation_snapshot):
         _id(version)
         if not isinstance(expected_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",expected_digest):
             fail("LEARNING_FORMAL_DEV_BINDING")
-        with closing(_connect(root)) as db:
-            snapshot=_formal_snapshot(db,version)
         receipt=read_independent_dev(version,expected_digest)
         fields={"schema","purpose","dataset_version","evaluation_snapshot_sha256","rows_sha256","rows","owner_id"}
         if (not isinstance(receipt,dict) or set(receipt)!=fields or
             receipt["schema"]!="gace.kb.independent-dev/v1" or receipt["purpose"]!="DEV" or
             receipt["dataset_version"]!=version or
-            receipt["evaluation_snapshot_sha256"]!=snapshot["evaluation_snapshot_sha256"] or
+            receipt["evaluation_snapshot_sha256"]!=evaluation_snapshot or
             receipt["rows_sha256"]!=expected_digest):
             fail("LEARNING_FORMAL_DEV_BINDING")
         _id(receipt["owner_id"])
@@ -1020,6 +1022,14 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                 fail("LEARNING_FORMAL_DEV_BINDING")
         if _json(_dump(read_independent_dev(version,expected_digest)).encode())!=receipt:
             fail("LEARNING_FORMAL_DEV_CHANGED")
+        return rows
+    def dev(version,expected_digest):
+        _id(version)
+        with closing(_connect(root)) as db:
+            snapshot=_formal_snapshot(db,version)
+        if snapshot.get("dev_holdout_digest")!=expected_digest or expected_digest is None:
+            fail("LEARNING_FORMAL_DEV_BINDING")
+        rows=read_dev_rows(version,expected_digest,snapshot["evaluation_snapshot_sha256"])
         with closing(_connect(root)) as db:
             if _formal_snapshot(db,version)!=snapshot:fail("LEARNING_FORMAL_DEV_CHANGED")
         return rows
@@ -1037,8 +1047,13 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if (not isinstance(selection,dict) or selection.get("dataset_version")!=version
                 or selection.get("target_model")!=target_model):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
-        value=selected_batch(selection)
-        dev_rows=dev(version,dev_digest)
+        # Verify DEV before writing the immutable training snapshot.
+        if set(selection)!={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}:
+            fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        dev_rows=read_dev_rows(version,dev_digest,selection["evaluation_snapshot_sha256"])
+        value=selected_batch(selection,dev_digest)
+        if dev(version,dev_digest)!=dev_rows:
+            fail("LEARNING_FORMAL_DEV_CHANGED")
         if read_selection(_json(_dump(request).encode()))!=selection:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         return {"batch":value,"dev_rows":dev_rows}
@@ -1076,7 +1091,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
 
 def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,
                                    evaluation_snapshot_sha256, policy_revision,
-                                   read_rights, read_verified_row, normalize_rows):
+                                   read_rights, read_verified_row, normalize_rows, dev_holdout_digest=None):
     """Private owner-side reader for Core's existing formal worker contract.
 
     Callbacks must be composed by the existing authenticated rights and
@@ -1092,6 +1107,8 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
     _id(dataset_version)
     _id(policy_revision)
+    if dev_holdout_digest is not None and (not isinstance(dev_holdout_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",dev_holdout_digest)):
+        fail("LEARNING_FORMAL_DEV_BINDING")
     if target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct"):
         fail("LEARNING_FORMAL_TARGET_MODEL_INVALID")
     if not isinstance(evaluation_snapshot_sha256,str) or not re.fullmatch(r"[a-f0-9]{64}",evaluation_snapshot_sha256):
@@ -1199,6 +1216,8 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
                   "verification_receipts":[p["receipt_sha256"] for p in proofs],
                   "row_digests":[r["example_digest"] for r in rows],
                   "exclusion_policy_sha256":sha(_dump(sorted(exclusion)).encode())}
+        if dev_holdout_digest is not None:
+            snapshot["dev_holdout_digest"]=dev_holdout_digest
         # Version-specific row digests include dataset_version; replay
         # identity instead uses the independently verified source and examples.
         logical_rows=sorted((_dump({"source_sha256":r["source_sha256"],"case_id":r["case_id"],
