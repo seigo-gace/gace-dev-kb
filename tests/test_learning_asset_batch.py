@@ -75,5 +75,44 @@ class CandidateBatchTests(unittest.TestCase):
         with self.assertRaisesRegex(LearningAssetContractError,"INDEX_MISMATCH"):
             store.get_candidate_batch(self.root,self.ids,include_local_review_payload=True)
 
+
+    def test_formal_consumption_is_idempotent_and_blocks_reuse(self):
+        # Synthetic immutable snapshot and owner readback: no actual rights or training grant.
+        version="formal-test-v1"
+        model="Qwen/Qwen3.5-4B"
+        snapshot={"dataset_version":version,"target_model":model,"dataset_digest":"a"*64,
+                  "rights_receipt_sha256":"b"*64}
+        raw=store._dump(snapshot)
+        with closing(store._connect(self.root,create=True)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY,snapshot_sha TEXT NOT NULL,metadata TEXT NOT NULL)")
+            db.execute("INSERT INTO formal_training_snapshots VALUES(?,?,?)",(version,store.sha(raw.encode()),raw))
+            db.commit()
+        def read(ver,digest):
+            self.assertEqual((ver,digest),(version,"a"*64))
+            body={"schema":"gace.ai-core.training-consumption/v1","stage":"TRAINED",
+                  "binding":{"run_id":"run-1","model":model,"checkpoint_revision":"base","dataset_version":version,
+                             "manifest_sha256":"c"*64,"artifact_sha256":"d"*64},
+                  "owner_binding":{"run_id":"run-1","writer_id":"writer-1","generation":1,
+                                   "binding_sha256":"e"*64,"dispatch_request_id":"exec-1","dispatch_packet_digest":"f"*64,
+                                   "dataset_digest":"a"*64,"holdout_digest":"1"*64,"checkpoint_manifest_sha256":"2"*64},
+                  "trained_receipt_digest":"3"*64,"trained_receipt_sha256":"4"*64,"rights_receipt_sha256":"b"*64}
+            return dict(body,consumption_digest=store.sha(store._dump(body).encode()))
+        def record(reader):
+            return store.record_formal_training_consumption(self.root,dataset_version=version,read_core_consumption=reader)
+        self.assertEqual(record(read),record(read))
+        self.assertEqual(store.read_formal_training_consumption(self.root,version),read(version,"a"*64))
+        def changed(ver,digest):
+            value=read(ver,digest)
+            value["trained_receipt_digest"]="5"*64
+            value["consumption_digest"]=store.sha(store._dump({k:v for k,v in value.items() if k!="consumption_digest"}).encode())
+            return value
+        with self.assertRaisesRegex(LearningAssetContractError,"CONSUMPTION_CONFLICT"):
+            record(changed)
+        with self.assertRaisesRegex(LearningAssetContractError,"BATCH_ALREADY_CONSUMED"):
+            store.read_authorized_verified_batch(self.root,dataset_version=version,asset_ids=self.ids,target_model=model,
+                evaluation_snapshot_sha256="1"*64,policy_revision="policy-v1",
+                read_rights=lambda *_:None,read_verified_row=lambda *_:None,normalize_rows=lambda *_:None)
+
+
 if __name__=="__main__":
     unittest.main()
