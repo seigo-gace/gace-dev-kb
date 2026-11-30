@@ -81,7 +81,7 @@ class CandidateBatchTests(unittest.TestCase):
         version="formal-test-v1"
         model="Qwen/Qwen3.5-4B"
         snapshot={"dataset_version":version,"target_model":model,"dataset_digest":"a"*64,
-                  "rights_receipt_sha256":"b"*64}
+                  "rights_receipt_sha256":"b"*64,"asset_ids":[self.ids[0]],"logical_batch_digest":"1"*64}
         raw=store._dump(snapshot)
         with closing(store._connect(self.root,create=True)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY,snapshot_sha TEXT NOT NULL,metadata TEXT NOT NULL)")
@@ -108,6 +108,20 @@ class CandidateBatchTests(unittest.TestCase):
             return value
         with self.assertRaisesRegex(LearningAssetContractError,"CONSUMPTION_CONFLICT"):
             record(changed)
+        # Explicit full replay must be a new strict superset, bound to an
+        # actual consumed parent. Neither renamed duplicates nor invented
+        # consumption digests authorize replay.
+        with closing(store._connect(self.root)) as db:
+            nxt={"dataset_version":"next-v2","target_model":model,"asset_ids":self.ids,
+                 "logical_batch_digest":"2"*64,
+                 "full_replay":{"dataset_version":version,"consumption_digest":read(version,"a"*64)["consumption_digest"]}}
+            store._assert_batch_not_previously_consumed(db,nxt)
+            with self.assertRaisesRegex(LearningAssetContractError,"REPLAY_BINDING"):
+                store._assert_batch_not_previously_consumed(db,{**nxt,"asset_ids":[self.ids[0]]})
+            with self.assertRaisesRegex(LearningAssetContractError,"REPLAY_PARENT_NOT_CONSUMED"):
+                store._assert_batch_not_previously_consumed(db,{**nxt,"full_replay":{**nxt["full_replay"],"consumption_digest":"0"*64}})
+            with self.assertRaisesRegex(LearningAssetContractError,"CONSUMED_ASSET_OVERLAP"):
+                store._assert_batch_not_previously_consumed(db,{k:v for k,v in nxt.items() if k!="full_replay"})
         with self.assertRaisesRegex(LearningAssetContractError,"BATCH_ALREADY_CONSUMED"):
             store.read_authorized_verified_batch(self.root,dataset_version=version,asset_ids=self.ids,target_model=model,
                 evaluation_snapshot_sha256="1"*64,policy_revision="policy-v1",

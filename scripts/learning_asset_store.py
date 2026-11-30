@@ -854,6 +854,30 @@ def _assert_batch_not_previously_consumed(db, snapshot, *, exclude_same_version=
     require owner reconciliation rather than assuming a renamed batch is new.
     Distinct batches and model targets remain independent.
     """
+    replay=snapshot.get("full_replay")
+    permitted=set()
+    current_ids=set(snapshot.get("asset_ids",[]))
+    if replay is not None:
+        if (not isinstance(replay,dict) or set(replay)!={"dataset_version","consumption_digest"}
+            or not isinstance(replay["consumption_digest"],str)
+            or not re.fullmatch(r"[a-f0-9]{64}",replay["consumption_digest"])
+            or replay["dataset_version"]==snapshot["dataset_version"]):
+            fail("LEARNING_FORMAL_REPLAY_BINDING")
+        _id(replay["dataset_version"])
+        parent=_formal_snapshot(db,replay["dataset_version"])
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_consumptions'").fetchone():
+            fail("LEARNING_FORMAL_REPLAY_PARENT_NOT_CONSUMED")
+        prior=db.execute("SELECT consumption_digest,metadata FROM formal_training_consumptions WHERE version=?",
+                         (replay["dataset_version"],)).fetchone()
+        if prior is None or prior[0]!=replay["consumption_digest"]:
+            fail("LEARNING_FORMAL_REPLAY_PARENT_NOT_CONSUMED")
+        receipt=_json(prior[1].encode())
+        _validate_formal_consumption(parent,receipt)
+        permitted=set(parent.get("asset_ids",[]))
+        if (receipt["consumption_digest"]!=prior[0] or parent["target_model"]!=snapshot["target_model"]
+            or parent.get("dev_holdout_digest")!=snapshot.get("dev_holdout_digest")
+            or not permitted or not permitted<current_ids):
+            fail("LEARNING_FORMAL_REPLAY_BINDING")
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_consumptions'").fetchone():
         return
     logical=snapshot.get("logical_batch_digest")
@@ -873,11 +897,20 @@ def _assert_batch_not_previously_consumed(db, snapshot, *, exclude_same_version=
         # epochs and same-run recovery belong to the original Core job.
         previous_ids=previous.get("asset_ids",[])
         current_ids=snapshot.get("asset_ids",[])
-        if set(previous_ids)&set(current_ids):
+        if (set(previous_ids)&set(current_ids))-permitted:
             fail("LEARNING_FORMAL_CONSUMED_ASSET_OVERLAP")
         previous_stable=previous.get("stable_asset_identities",[])
         current_stable=snapshot.get("stable_asset_identities",[])
-        if set(previous_stable)&set(current_stable):
+        # The only deliberately repeated examples are exact IDs from the
+        # verified parent. Any extra alias is still a duplicate.
+        allowed_stable=set()
+        if permitted:
+            if verified_records is not None:
+                allowed_stable={stable_asset_identity(verified_records[aid])
+                                for aid in permitted if aid in verified_records}
+            else:
+                allowed_stable=set(snapshot.get("full_replay_stable_identities",[]))
+        if (set(previous_stable)&set(current_stable))-allowed_stable:
             fail("LEARNING_FORMAL_CONSUMED_ASSET_OVERLAP")
         # Old snapshots never gain new metadata retrospectively. Resolve
         # their original IDs from the same already-audited active record
@@ -886,7 +919,7 @@ def _assert_batch_not_previously_consumed(db, snapshot, *, exclude_same_version=
         if verified_records is not None and current_stable and not previous_stable:
             prior_stable={stable_asset_identity(verified_records[aid])
                           for aid in previous_ids if aid in verified_records}
-            if prior_stable&set(current_stable):
+            if (prior_stable&set(current_stable))-allowed_stable:
                 fail("LEARNING_FORMAL_CONSUMED_ASSET_OVERLAP")
 
 
@@ -996,13 +1029,13 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
     def selected_batch(selection, dev_digest):
         fields={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
-        if not isinstance(selection,dict) or set(selection)!=fields:
+        if not isinstance(selection,dict) or set(selection) not in (fields,fields|{"full_replay"}):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         return read_authorized_verified_batch(root,dataset_version=selection["dataset_version"],
              asset_ids=selection["asset_ids"],target_model=selection["target_model"],
              evaluation_snapshot_sha256=selection["evaluation_snapshot_sha256"],policy_revision=selection["policy_revision"],
              read_rights=read_rights,read_verified_row=read_verified_row,normalize_rows=normalize_rows,
-             dev_holdout_digest=dev_digest)
+             dev_holdout_digest=dev_digest,**({"full_replay":selection["full_replay"]} if "full_replay" in selection else {}))
     def batch(job):
         fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
                 "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
@@ -1010,7 +1043,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
             fail("LEARNING_FORMAL_JOB_BINDING")
         selected=read_selection(_json(_dump(job).encode()))
         selection_fields={"packet_digest","dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
-        if not isinstance(selected,dict) or set(selected)!=selection_fields or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
+        if not isinstance(selected,dict) or set(selected) not in (selection_fields,selection_fields|{"full_replay"}) or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         selection=_json(_dump(selected).encode())
         dev(job["dataset_version"],job["dev_holdout_digest"])
@@ -1068,7 +1101,8 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                 or selection.get("target_model")!=target_model):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         # Verify DEV before writing the immutable training snapshot.
-        if set(selection)!={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}:
+        fields={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
+        if set(selection) not in (fields,fields|{"full_replay"}):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         dev_rows=read_dev_rows(version,dev_digest,selection["evaluation_snapshot_sha256"])
         value=selected_batch(selection,dev_digest)
@@ -1111,7 +1145,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
 
 def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,
                                    evaluation_snapshot_sha256, policy_revision,
-                                   read_rights, read_verified_row, normalize_rows, dev_holdout_digest=None):
+                                   read_rights, read_verified_row, normalize_rows, dev_holdout_digest=None, full_replay=None):
     """Private owner-side reader for Core's existing formal worker contract.
 
     Callbacks must be composed by the existing authenticated rights and
@@ -1245,6 +1279,13 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
             "messages":r["messages"]}) for r in rows))
         snapshot["logical_batch_digest"]=sha(_dump({"target_model":target_model,"rows":logical_rows}).encode())
         snapshot["stable_asset_identities"]=sorted(stable_asset_identity(records[aid]) for aid in ids)
+        if full_replay is not None:
+            snapshot["full_replay"]=_json(_dump(full_replay).encode())
+            if not isinstance(full_replay,dict) or "dataset_version" not in full_replay:
+                fail("LEARNING_FORMAL_REPLAY_BINDING")
+            parent=_formal_snapshot(db,full_replay["dataset_version"])
+            snapshot["full_replay_stable_identities"]=sorted(stable_asset_identity(records[aid])
+                for aid in parent.get("asset_ids",[]) if aid in records)
         _assert_batch_not_previously_consumed(db,snapshot,verified_records={r["learning_asset_id"]:r for r in all_records})
         db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY, snapshot_sha TEXT NOT NULL, metadata TEXT NOT NULL)")
         prior=db.execute("SELECT snapshot_sha,metadata FROM formal_training_snapshots WHERE version=?",(dataset_version,)).fetchone()
