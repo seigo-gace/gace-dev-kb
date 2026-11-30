@@ -951,6 +951,94 @@ def read_formal_training_consumption(root: Path, dataset_version):
         db.close()
 
 
+def read_bound_core_consumption_ack(root: Path, *, binding):
+    """Owner-only acknowledgement derived from the existing committed DB row."""
+    if not isinstance(binding,dict) or set(binding)!={"run_id","model","checkpoint_revision","dataset_version","manifest_sha256","artifact_sha256"}:
+        fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+    value=read_formal_training_consumption(root,binding["dataset_version"])
+    if value is None:return None
+    if value["binding"]!=binding:fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+    return {"schema":"gace.kb.training-consumption-ack/v1",
+            "binding":value["binding"],"consumption_digest":value["consumption_digest"]}
+
+
+def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
+                               read_verified_row, normalize_rows, read_owner_consumption,
+                               read_independent_dev, read_coverage_decision=None):
+    """Compose the existing KB store with actual owner readers.
+
+    This is an in-process adapter for the installed owner, not a network
+    receiver, rights issuer, verifier, training scheduler or CLI grant.
+    """
+    if not all(callable(x) for x in (read_selection,read_rights,read_verified_row,
+                                     normalize_rows,read_owner_consumption,read_independent_dev)):
+        fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    def batch(job):
+        fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
+                "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
+        if not isinstance(job,dict) or set(job)!=fields:
+            fail("LEARNING_FORMAL_JOB_BINDING")
+        selected=read_selection(_json(_dump(job).encode()))
+        selection_fields={"packet_digest","dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
+        if not isinstance(selected,dict) or set(selected)!=selection_fields or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
+            fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        selection=_json(_dump(selected).encode())
+        value=read_authorized_verified_batch(root,dataset_version=selection["dataset_version"],
+             asset_ids=selection["asset_ids"],target_model=selection["target_model"],
+             evaluation_snapshot_sha256=selection["evaluation_snapshot_sha256"],policy_revision=selection["policy_revision"],
+             read_rights=read_rights,read_verified_row=read_verified_row,normalize_rows=normalize_rows)
+        if (value["dataset_digest"]!=job["dataset_digest"] or
+            value["rights_receipt_sha256"]!=job["rights_receipt_sha256"] or read_selection(job)!=selection):
+            fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        return value
+    def dev(version,expected_digest):
+        _id(version)
+        if not isinstance(expected_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",expected_digest):
+            fail("LEARNING_FORMAL_DEV_BINDING")
+        rows=read_independent_dev(version,expected_digest)
+        if not isinstance(rows,list) or not rows or sha(_dump(rows).encode())!=expected_digest:
+            fail("LEARNING_FORMAL_DEV_BINDING")
+        with closing(_connect(root)) as db:
+            snapshot=_formal_snapshot(db,version)
+        # DEV belongs to the independent evaluator; do not accept its
+        # ADOPTION or FINAL set through this training-only projection.
+        for row in rows:
+            if not isinstance(row,(list,tuple)) or len(row)!=3 or not isinstance(row[0],str) or not isinstance(row[2],list) or sha(_dump(row[2]).encode())!=row[1]:
+                fail("LEARNING_FORMAL_DEV_BINDING")
+        if read_independent_dev(version,expected_digest)!=rows:
+            fail("LEARNING_FORMAL_DEV_CHANGED")
+        return rows
+    def record(binding):
+        record_bound_core_consumption(root,binding=binding,read_owner_consumption=read_owner_consumption)
+        return read_bound_core_consumption_ack(root,binding=binding)
+    def read_ack(binding):
+        return read_bound_core_consumption_ack(root,binding=binding)
+    def coverage(need_digest):
+        import time
+        if not callable(read_coverage_decision) or not isinstance(need_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",need_digest):
+            fail("LEARNING_AUTO_COVERAGE_OWNER_REQUIRED")
+        value=read_coverage_decision(need_digest)
+        fields={"schema","need_digest","decision","topic","asset_refs","evidence_sha256","owner_id","expires_at"}
+        if (not isinstance(value,dict) or set(value)!=fields or value["schema"]!="gace.kb.auto-coverage/v1"
+            or value["need_digest"]!=need_digest or value["decision"] not in ("COVERED","TEACHER_REQUIRED")
+            or value["topic"] not in ("requirements","architecture","orchestration","debugging","recovery","quality","kb","javascript")
+            or type(value["expires_at"]) is not int or value["expires_at"]<=int(time.time())
+            or not isinstance(value["evidence_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",value["evidence_sha256"])
+            or not isinstance(value["asset_refs"],list) or len(value["asset_refs"])>128
+            or len(set(value["asset_refs"]))!=len(value["asset_refs"])
+            or (value["decision"]=="COVERED" and not value["asset_refs"])):
+            fail("LEARNING_AUTO_COVERAGE_INVALID")
+        _id(value["owner_id"])
+        for aid in value["asset_refs"]:_id(aid)
+        # A negative search is not sufficient to declare TEACHER_REQUIRED.
+        # The actual coverage owner supplies the assessment and evidence.
+        if read_coverage_decision(need_digest)!=value:fail("LEARNING_AUTO_COVERAGE_CHANGED")
+        return _json(_dump(value).encode())
+    return {"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
+            "record_kb_consumption":record,"read_kb_consumption":read_ack,
+            "read_auto_coverage":coverage}
+
+
 def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,
                                    evaluation_snapshot_sha256, policy_revision,
                                    read_rights, read_verified_row, normalize_rows):
