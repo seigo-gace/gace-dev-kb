@@ -846,6 +846,29 @@ def _formal_snapshot(db, version):
     return value
 
 
+def _assert_batch_not_previously_consumed(db, snapshot, *, exclude_same_version=False):
+    """Reject replay under another dataset version using stable batch identity.
+
+    Legacy snapshots lack the logical digest; identical selected assets then
+    require owner reconciliation rather than assuming a renamed batch is new.
+    Distinct batches and model targets remain independent.
+    """
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_consumptions'").fetchone():
+        return
+    logical=snapshot.get("logical_batch_digest")
+    for (version,) in db.execute("SELECT version FROM formal_training_consumptions WHERE model=?",(snapshot["target_model"],)):
+        if version==snapshot["dataset_version"]:
+            if exclude_same_version:continue
+            fail("LEARNING_FORMAL_BATCH_ALREADY_CONSUMED")
+        previous=_formal_snapshot(db,version)
+        prior_logical=previous.get("logical_batch_digest")
+        if logical is not None and prior_logical is not None:
+            if logical==prior_logical:
+                fail("LEARNING_FORMAL_BATCH_ALREADY_CONSUMED")
+        elif previous.get("asset_ids") and snapshot.get("asset_ids") and sorted(previous["asset_ids"])==sorted(snapshot["asset_ids"]):
+            fail("LEARNING_FORMAL_LEGACY_BATCH_RECONCILIATION_REQUIRED")
+
+
 def record_formal_training_consumption(root: Path, *, dataset_version, read_core_consumption):
     """Record the actual Core TRAINED result once; no training or adoption effect.
 
@@ -870,6 +893,7 @@ def record_formal_training_consumption(root: Path, *, dataset_version, read_core
         if old is not None:
             if old!=expected:fail("LEARNING_FORMAL_CONSUMPTION_CONFLICT")
         else:
+            _assert_batch_not_previously_consumed(db,snapshot,exclude_same_version=True)
             try:
                 db.execute("INSERT INTO formal_training_consumptions(version,model,run_id,dispatch_request_id,consumption_digest,metadata) VALUES(?,?,?,?,?,?)",
                            (dataset_version,value["binding"]["model"],value["binding"]["run_id"],
@@ -1052,9 +1076,20 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
                   "verification_receipts":[p["receipt_sha256"] for p in proofs],
                   "row_digests":[r["example_digest"] for r in rows],
                   "exclusion_policy_sha256":sha(_dump(sorted(exclusion)).encode())}
-        raw=_dump(snapshot)
+        # Version-specific row digests include dataset_version; replay
+        # identity instead uses the independently verified source and examples.
+        logical_rows=sorted((_dump({"source_sha256":r["source_sha256"],"case_id":r["case_id"],
+            "scenario_group":r["scenario_group"],"dataset_split":r["dataset_split"],
+            "messages":r["messages"]}) for r in rows))
+        snapshot["logical_batch_digest"]=sha(_dump({"target_model":target_model,"rows":logical_rows}).encode())
+        _assert_batch_not_previously_consumed(db,snapshot)
         db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY, snapshot_sha TEXT NOT NULL, metadata TEXT NOT NULL)")
         prior=db.execute("SELECT snapshot_sha,metadata FROM formal_training_snapshots WHERE version=?",(dataset_version,)).fetchone()
+        # Read legacy versions without changing their immutable metadata.
+        if prior is not None:
+            old=_formal_snapshot(db,dataset_version)
+            if "logical_batch_digest" not in old:snapshot.pop("logical_batch_digest")
+        raw=_dump(snapshot)
         expected=(sha(raw.encode()),raw)
         if prior is None:
             db.execute("INSERT INTO formal_training_snapshots(version,snapshot_sha,metadata) VALUES(?,?,?)",(dataset_version,*expected))
