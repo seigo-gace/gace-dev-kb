@@ -847,7 +847,7 @@ def _formal_snapshot(db, version):
     return value
 
 
-def _assert_batch_not_previously_consumed(db, snapshot, *, exclude_same_version=False):
+def _assert_batch_not_previously_consumed(db, snapshot, *, exclude_same_version=False, verified_records=None):
     """Reject replay under another dataset version using stable batch identity.
 
     Legacy snapshots lack the logical digest; identical selected assets then
@@ -868,6 +868,26 @@ def _assert_batch_not_previously_consumed(db, snapshot, *, exclude_same_version=
                 fail("LEARNING_FORMAL_BATCH_ALREADY_CONSUMED")
         elif previous.get("asset_ids") and snapshot.get("asset_ids") and sorted(previous["asset_ids"])==sorted(snapshot["asset_ids"]):
             fail("LEARNING_FORMAL_LEGACY_BATCH_RECONCILIATION_REQUIRED")
+        # A different batch digest must not allow an already consumed asset
+        # to be silently mixed into the next incremental batch. Repeated
+        # epochs and same-run recovery belong to the original Core job.
+        previous_ids=previous.get("asset_ids",[])
+        current_ids=snapshot.get("asset_ids",[])
+        if set(previous_ids)&set(current_ids):
+            fail("LEARNING_FORMAL_CONSUMED_ASSET_OVERLAP")
+        previous_stable=previous.get("stable_asset_identities",[])
+        current_stable=snapshot.get("stable_asset_identities",[])
+        if set(previous_stable)&set(current_stable):
+            fail("LEARNING_FORMAL_CONSUMED_ASSET_OVERLAP")
+        # Old snapshots never gain new metadata retrospectively. Resolve
+        # their original IDs from the same already-audited active record
+        # set when preparing a new batch. Historical exclusions remain out
+        # of the normal candidate set.
+        if verified_records is not None and current_stable and not previous_stable:
+            prior_stable={stable_asset_identity(verified_records[aid])
+                          for aid in previous_ids if aid in verified_records}
+            if prior_stable&set(current_stable):
+                fail("LEARNING_FORMAL_CONSUMED_ASSET_OVERLAP")
 
 
 def record_formal_training_consumption(root: Path, *, dataset_version, read_core_consumption):
@@ -1224,13 +1244,15 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
             "scenario_group":r["scenario_group"],"dataset_split":r["dataset_split"],
             "messages":r["messages"]}) for r in rows))
         snapshot["logical_batch_digest"]=sha(_dump({"target_model":target_model,"rows":logical_rows}).encode())
-        _assert_batch_not_previously_consumed(db,snapshot)
+        snapshot["stable_asset_identities"]=sorted(stable_asset_identity(records[aid]) for aid in ids)
+        _assert_batch_not_previously_consumed(db,snapshot,verified_records={r["learning_asset_id"]:r for r in all_records})
         db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY, snapshot_sha TEXT NOT NULL, metadata TEXT NOT NULL)")
         prior=db.execute("SELECT snapshot_sha,metadata FROM formal_training_snapshots WHERE version=?",(dataset_version,)).fetchone()
         # Read legacy versions without changing their immutable metadata.
         if prior is not None:
             old=_formal_snapshot(db,dataset_version)
             if "logical_batch_digest" not in old:snapshot.pop("logical_batch_digest")
+            if "stable_asset_identities" not in old:snapshot.pop("stable_asset_identities")
         raw=_dump(snapshot)
         expected=(sha(raw.encode()),raw)
         if prior is None:

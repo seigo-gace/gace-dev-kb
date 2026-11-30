@@ -115,6 +115,42 @@ class CandidateBatchTests(unittest.TestCase):
 
 
 
+    def test_next_batch_rejects_partial_overlap_and_cross_version_identity(self):
+        model="Qwen/Qwen3.5-4B"
+        old={"dataset_version":"old-batch","target_model":model,
+             "asset_ids":[self.ids[0]],"logical_batch_digest":"a"*64}
+        raw=store._dump(old)
+        with closing(store._connect(self.root,create=True)) as db:
+            db.execute("CREATE TABLE formal_training_snapshots(version TEXT PRIMARY KEY,snapshot_sha TEXT NOT NULL,metadata TEXT NOT NULL)")
+            db.execute("INSERT INTO formal_training_snapshots VALUES(?,?,?)",(old["dataset_version"],store.sha(raw.encode()),raw))
+            store._formal_consumption_table(db)
+            db.execute("INSERT INTO formal_training_consumptions VALUES(?,?,?,?,?,?)",
+                       (old["dataset_version"],model,"run-old","dispatch-old","c"*64,"{}"))
+            candidate={"dataset_version":"next-batch","target_model":model,
+                       "asset_ids":self.ids,"logical_batch_digest":"b"*64}
+            with self.assertRaisesRegex(LearningAssetContractError,"CONSUMED_ASSET_OVERLAP"):
+                store._assert_batch_not_previously_consumed(db,candidate)
+            candidate["asset_ids"]=[self.ids[1]]
+            store._assert_batch_not_previously_consumed(db,candidate)
+            record={"case_id":"case-1","example_group_id":"group-1","split":"train","source_sha256":"d"*64}
+            candidate["asset_ids"]=["new-version:case-1"]
+            candidate["stable_asset_identities"]=[store.stable_asset_identity(record)]
+            with self.assertRaisesRegex(LearningAssetContractError,"CONSUMED_ASSET_OVERLAP"):
+                store._assert_batch_not_previously_consumed(db,candidate,verified_records={self.ids[0]:record})
+            # Model-specific learning remains independent.
+            candidate["target_model"]="Qwen/Qwen2.5-Coder-7B-Instruct"
+            store._assert_batch_not_previously_consumed(db,candidate,verified_records={self.ids[0]:record})
+            # Reconciliation of the original completed version remains legal.
+            store._assert_batch_not_previously_consumed(db,old,exclude_same_version=True)
+            # Newly published snapshots carry stable identities directly.
+            old["stable_asset_identities"]=[store.stable_asset_identity(record)]
+            raw=store._dump(old)
+            db.execute("UPDATE formal_training_snapshots SET snapshot_sha=?,metadata=? WHERE version=?",
+                       (store.sha(raw.encode()),raw,old["dataset_version"]))
+            candidate["target_model"]=model
+            with self.assertRaisesRegex(LearningAssetContractError,"CONSUMED_ASSET_OVERLAP"):
+                store._assert_batch_not_previously_consumed(db,candidate)
+
     def test_auto_coverage_rejects_mutated_owner_readback_and_expiry(self):
         need="a"*64
         value={"schema":"gace.kb.auto-coverage/v1","need_digest":need,
