@@ -24,7 +24,7 @@ OPS = {
     "probe": 0, "prepare_formal_batch": 3, "read_authorized_verified_batch": 1, "read_dev_holdout": 2,
     "read_kb_consumption": 1, "record_kb_consumption": 2, "read_auto_coverage": 1,
 }
-CALLBACKS = ("read_selection", "read_rights", "read_verified_row", "normalize_rows",
+CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
 
 
@@ -96,13 +96,21 @@ class CoreSession:
     def __init__(self, root, authority=None):
         self.receipt = None
         self.readers = None
+        self.normalizer = None
         if authority is not None:
             def read_core(binding):
                 if self.receipt is None or self.receipt.get("binding") != binding:
                     fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
                 return json.loads(json.dumps(self.receipt, allow_nan=False))
+            callbacks = dict(authority)
+            callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
-                                                       **authority)
+                                                       **callbacks)
+
+    def normalize_rows(self, rows, model):
+        if self.normalizer is None:
+            fail("LEARNING_CORE_NORMALIZER_NOT_CONNECTED")
+        return self.normalizer(rows, model)
 
     def call(self, op, args):
         if not isinstance(op, str) or op not in OPS or not isinstance(args, list) or len(args) != OPS[op]:
@@ -141,6 +149,21 @@ class CoreSession:
             if (set(request) != {"schema", "id", "op", "args"} or request.get("schema") != SCHEMA
                     or not isinstance(ident, str) or not re.fullmatch("[a-f0-9]{32}", ident)):
                 fail("LEARNING_CORE_REQUEST_INVALID")
+            used = False
+            def normalize(rows, model):
+                nonlocal used
+                if used or request["op"] not in ("prepare_formal_batch", "read_authorized_verified_batch"):
+                    fail("LEARNING_CORE_NORMALIZER_INVALID")
+                used = True
+                write_frame(sink, {"schema": SCHEMA, "id": ident,
+                                   "kind": "normalize_rows", "args": [rows, model]})
+                response = read_frame(source)
+                if (set(response) != {"schema", "id", "kind", "ok", "result"}
+                        or response["schema"] != SCHEMA or response["id"] != ident
+                        or response["kind"] != "normalize_result" or response["ok"] is not True):
+                    fail("LEARNING_CORE_NORMALIZATION_DENIED")
+                return response["result"]
+            self.normalizer = normalize
             try:
                 result = self.call(request["op"], request["args"])
                 reply = {"schema": SCHEMA, "id": ident, "ok": True, "result": result}
@@ -148,6 +171,8 @@ class CoreSession:
                 json.dumps(reply, allow_nan=False)
             except Exception:
                 reply = {"schema": SCHEMA, "id": ident, "ok": False, "error": "OWNER_DENIED"}
+            finally:
+                self.normalizer = None
             write_frame(sink, reply)
 
 

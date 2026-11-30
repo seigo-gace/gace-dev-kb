@@ -35,6 +35,23 @@ class CoreTransportTests(unittest.TestCase):
             with self.assertRaises(LearningAssetContractError):
                 session.call("record_kb_consumption",[binding,{**receipt,"stage":"PROMOTED"}])
 
+    def test_normalization_uses_same_core_session(self):
+        source=io.BytesIO()
+        ident="a"*32
+        transport.write_frame(source,{"schema":transport.SCHEMA,"state":"READY"})
+        transport.write_frame(source,{"schema":transport.SCHEMA,"id":ident,"op":"prepare_formal_batch","args":["v","model","digest"]})
+        transport.write_frame(source,{"schema":transport.SCHEMA,"id":ident,"kind":"normalize_result","ok":True,"result":[["case","digest",[],{}]]})
+        source.seek(0);sink=io.BytesIO()
+        def compose(root,*,read_owner_consumption,normalize_rows,**callbacks):
+            return {"prepare_formal_batch":lambda *_:normalize_rows([{"row":1}],"model")}
+        with patch.object(transport,"create_formal_owner_readers",side_effect=compose):
+            session=transport.CoreSession(pathlib.Path("."),{})
+            session.serve(source,sink)
+        sink.seek(0)
+        self.assertEqual(transport.read_frame(sink),{"schema":transport.SCHEMA,"id":ident,"kind":"normalize_rows","args":[[{"row":1}],"model"]})
+        self.assertEqual(transport.read_frame(sink)["result"],[["case","digest",[],{}]])
+        self.assertIsNone(session.normalizer)
+
     def test_frame_roundtrip_and_denial(self):
         source=io.BytesIO()
         transport.write_frame(source,{"schema":transport.SCHEMA,"state":"READY"})
