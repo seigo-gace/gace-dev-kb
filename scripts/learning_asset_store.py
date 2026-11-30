@@ -995,18 +995,28 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         _id(version)
         if not isinstance(expected_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",expected_digest):
             fail("LEARNING_FORMAL_DEV_BINDING")
-        rows=read_independent_dev(version,expected_digest)
-        if not isinstance(rows,list) or not rows or sha(_dump(rows).encode())!=expected_digest:
-            fail("LEARNING_FORMAL_DEV_BINDING")
         with closing(_connect(root)) as db:
             snapshot=_formal_snapshot(db,version)
-        # DEV belongs to the independent evaluator; do not accept its
-        # ADOPTION or FINAL set through this training-only projection.
+        receipt=read_independent_dev(version,expected_digest)
+        fields={"schema","purpose","dataset_version","evaluation_snapshot_sha256","rows_sha256","rows","owner_id"}
+        if (not isinstance(receipt,dict) or set(receipt)!=fields or
+            receipt["schema"]!="gace.kb.independent-dev/v1" or receipt["purpose"]!="DEV" or
+            receipt["dataset_version"]!=version or
+            receipt["evaluation_snapshot_sha256"]!=snapshot["evaluation_snapshot_sha256"] or
+            receipt["rows_sha256"]!=expected_digest):
+            fail("LEARNING_FORMAL_DEV_BINDING")
+        _id(receipt["owner_id"])
+        receipt=_json(_dump(receipt).encode())
+        rows=receipt["rows"]
+        if not isinstance(rows,list) or not rows or sha(_dump(rows).encode())!=expected_digest:
+            fail("LEARNING_FORMAL_DEV_BINDING")
         for row in rows:
-            if not isinstance(row,(list,tuple)) or len(row)!=3 or not isinstance(row[0],str) or not isinstance(row[2],list) or sha(_dump(row[2]).encode())!=row[1]:
+            if not isinstance(row,list) or len(row)!=3 or not isinstance(row[0],str) or not isinstance(row[2],list) or sha(_dump(row[2]).encode())!=row[1]:
                 fail("LEARNING_FORMAL_DEV_BINDING")
-        if read_independent_dev(version,expected_digest)!=rows:
+        if _json(_dump(read_independent_dev(version,expected_digest)).encode())!=receipt:
             fail("LEARNING_FORMAL_DEV_CHANGED")
+        with closing(_connect(root)) as db:
+            if _formal_snapshot(db,version)!=snapshot:fail("LEARNING_FORMAL_DEV_CHANGED")
         return rows
     def record(binding):
         record_bound_core_consumption(root,binding=binding,read_owner_consumption=read_owner_consumption)
