@@ -882,6 +882,36 @@ def record_formal_training_consumption(root: Path, *, dataset_version, read_core
         db.close()
 
 
+
+def record_bound_core_consumption(root: Path, *, binding, read_owner_consumption):
+    """Bind the private Core OwnerClient.read_consumption contract to KB storage.
+
+    The caller composes the authenticated owner client. The binding identifies
+    the requested result; it is not a receipt or an authorization to train.
+    No connection to an untrusted URL or caller-supplied receipt is accepted.
+    """
+    fields={"run_id","model","checkpoint_revision","dataset_version","manifest_sha256","artifact_sha256"}
+    if not isinstance(binding,dict) or set(binding)!=fields:
+        fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+    if not callable(read_owner_consumption):
+        fail("LEARNING_FORMAL_CONSUMPTION_OWNER_REQUIRED")
+    expected=_json(_dump(binding).encode())
+    _id(expected["run_id"]);_id(expected["dataset_version"])
+    for key in ("manifest_sha256","artifact_sha256"):
+        if not isinstance(expected[key],str) or not re.fullmatch(r"[a-f0-9]{64}",expected[key]):
+            fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+    if expected["model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or not isinstance(expected["checkpoint_revision"],str) or not expected["checkpoint_revision"]:
+        fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+    def read_bound(version,digest):
+        if version!=expected["dataset_version"]:
+            fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+        value=read_owner_consumption(_json(_dump(expected).encode()))
+        if not isinstance(value,dict) or value.get("binding")!=expected or not isinstance(value.get("owner_binding"),dict) or value["owner_binding"].get("dataset_digest")!=digest:
+            fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
+        return value
+    return record_formal_training_consumption(root,dataset_version=expected["dataset_version"],read_core_consumption=read_bound)
+
+
 def read_formal_training_consumption(root: Path, dataset_version):
     _id(dataset_version)
     db=_connect(root)
