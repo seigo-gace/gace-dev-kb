@@ -114,5 +114,33 @@ class CandidateBatchTests(unittest.TestCase):
                 read_rights=lambda *_:None,read_verified_row=lambda *_:None,normalize_rows=lambda *_:None)
 
 
+
+    def test_auto_coverage_rejects_mutated_owner_readback_and_expiry(self):
+        need="a"*64
+        value={"schema":"gace.kb.auto-coverage/v1","need_digest":need,
+               "decision":"COVERED","topic":"debugging","asset_refs":[self.ids[0]],
+               "evidence_sha256":"b"*64,"owner_id":"coverage-owner","expires_at":200}
+        def reader(callback):
+            return store.create_formal_owner_readers(self.root,
+                read_selection=lambda *_:None,read_rights=lambda *_:None,
+                read_verified_row=lambda *_:None,normalize_rows=lambda *_:None,
+                read_owner_consumption=lambda *_:None,read_independent_dev=lambda *_:None,
+                read_coverage_decision=callback)["read_auto_coverage"]
+        with patch("time.time",return_value=100):
+            result=reader(lambda _:value)(need)
+            self.assertEqual(result,value)
+            self.assertIsNot(result,value)
+            calls=[]
+            def changed(_):
+                calls.append(1)
+                if len(calls)==2:value["asset_refs"].append(self.ids[1])
+                return value
+            with self.assertRaisesRegex(LearningAssetContractError,"COVERAGE_CHANGED"):
+                reader(changed)(need)
+        with patch("time.time",side_effect=[100,200]):
+            with self.assertRaisesRegex(LearningAssetContractError,"COVERAGE_CHANGED"):
+                reader(lambda _:value)(need)
+
+
 if __name__=="__main__":
     unittest.main()

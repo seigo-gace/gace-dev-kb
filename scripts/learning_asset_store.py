@@ -1027,7 +1027,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         import time
         if not callable(read_coverage_decision) or not isinstance(need_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",need_digest):
             fail("LEARNING_AUTO_COVERAGE_OWNER_REQUIRED")
-        value=read_coverage_decision(need_digest)
+        value=_json(_dump(read_coverage_decision(need_digest)).encode())
         fields={"schema","need_digest","decision","topic","asset_refs","evidence_sha256","owner_id","expires_at"}
         if (not isinstance(value,dict) or set(value)!=fields or value["schema"]!="gace.kb.auto-coverage/v1"
             or value["need_digest"]!=need_digest or value["decision"] not in ("COVERED","TEACHER_REQUIRED")
@@ -1042,8 +1042,9 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         for aid in value["asset_refs"]:_id(aid)
         # A negative search is not sufficient to declare TEACHER_REQUIRED.
         # The actual coverage owner supplies the assessment and evidence.
-        if read_coverage_decision(need_digest)!=value:fail("LEARNING_AUTO_COVERAGE_CHANGED")
-        return _json(_dump(value).encode())
+        if _json(_dump(read_coverage_decision(need_digest)).encode())!=value or value["expires_at"]<=int(time.time()):
+            fail("LEARNING_AUTO_COVERAGE_CHANGED")
+        return value
     return {"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
             "record_kb_consumption":record,"read_kb_consumption":read_ack,
             "read_auto_coverage":coverage}
