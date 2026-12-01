@@ -739,7 +739,7 @@ def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verifica
     case="dq-case-"+candidate
     original={"id":case,**source["review_input"],
               "teacher_output":{"packet_json":_dump(packet),"verification_json":_dump(proof)}}
-    member=(_dump(original)+"\\n").encode()
+    member=(_dump(original)+"\n").encode()
     name="candidates/teacher_case.jsonl"
     descriptors={name:{"role":"training_"+source["kind"],"source_id":case,
         "sha256":sha(member),"bytes":len(member),"count":1,

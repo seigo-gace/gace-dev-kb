@@ -171,7 +171,7 @@ class CoreTransportTests(unittest.TestCase):
             root=pathlib.Path(td);(root/"data").mkdir()
             name="candidates/source.jsonl"
             raw=(_dump({"id":"efficiency-fixture","instruction":"Find the redundant operation in this example.",
-                        "context":"An unrelated deterministic local fixture."})+"\\n").encode()
+                        "context":"An unrelated deterministic local fixture."})+"\n").encode()
             desc={name:{"role":"training_sft","source_id":"fixture-source","sha256":sha(raw),
                         "bytes":len(raw),"count":1,"lineage_sha256":[]}}
             bundle=build_generic("9.123",desc,{name:raw});_register_raw(root,bundle,sha(bundle))
