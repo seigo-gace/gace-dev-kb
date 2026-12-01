@@ -67,6 +67,49 @@ class CoreTransportTests(unittest.TestCase):
             self.assertEqual(call.args,(pathlib.Path("."),))
             self.assertEqual(call.kwargs,{"authority_sha256":"a"*64})
 
+    def test_teacher_candidate_return_registers_only_candidate_and_is_idempotent(self):
+        import hashlib,json,tempfile
+        from learning_asset_store import register_teacher_candidate,get_original_review_batch
+        h=lambda s:hashlib.sha256(s.encode()).hexdigest()
+        rid="11111111-1111-1111-1111-111111111111"
+        case="itc-javascript-"+rid;code="module.exports=(n,a,b)=>Math.max(a,Math.min(n,b));"
+        unit={"candidate_sha256":h(code),"test_sha256":"b"*64}
+        binding={"execution_unit":unit,"execution_unit_digest":"a"*64,**unit}
+        receipt={**unit,"execution_unit_digest":"a"*64,"pass":True,"code":0,"timed_out":False,
+                 "assertion_count":9,"verified_assertion_count":9}
+        record={"schema":"debugai.interactive-teaching-kb-candidate/v1","id":rid,"topic":"javascript",
+                "training_eligible":True,"verdict":"TEACHER_PASS","verification":"SANDBOX_PASS",
+                "digest":"c"*64,"student_answer":{"code":code},"evidence_binding":binding,"sandbox_evidence":receipt}
+        row={"schema":"debugai.teacher-training-candidate/v1","source_schema":record["schema"],
+             "source_id":rid,"source_digest":record["digest"],"teacher_model":"deepseek/deepseek-v4.1-flash-1017",
+             "student_model":"Qwen/Qwen3.5-4B","dataset_split":"sft","interactive_topic":"javascript",
+             "interactive_verdict":"TEACHER_PASS","interactive_verification":"SANDBOX_PASS",
+             "training_execution_allowed":False,"execution_authority":"NONE","provenance":"interactive_teaching_kb",
+             "independent_check":"SANDBOX_BOUND","verification_status":"interactive_teaching_sandbox_pass",
+             "case_id":case,"scenario_group":case,"scenario_family":"interactive:javascript",
+             "execution_unit_digest":"a"*64,"student_execution_unit":unit,
+             "messages":[{"role":"system","content":"fixture"},{"role":"user","content":json.dumps({"task":{"case_id":case,"instruction":"Implement a bounded function.","data_class":"SYNTHETIC_QUALIFICATION"}})},
+                         {"role":"assistant","content":json.dumps({"correction":code})}]}
+        raw=json.dumps(record);packet={"schema":"gace.dq.teacher-candidate-return/v1","record_json":raw,"record_sha256":h(raw),"row":row}
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            first=register_teacher_candidate(root,packet)
+            self.assertEqual(first["status"],"REGISTERED")
+            self.assertFalse(first["training_execution_authorized"])
+            second=register_teacher_candidate(root,packet)
+            self.assertEqual(second["status"],"ALREADY_REGISTERED")
+            self.assertEqual(first["asset_id"],second["asset_id"])
+            review=get_original_review_batch(root,[first["asset_id"]])[0]
+            self.assertEqual(set(review["review_input"]),{"instruction","context"})
+            self.assertNotIn(code,str(review))
+            with self.assertRaisesRegex(LearningAssetContractError,"ROW_BINDING"):
+                register_teacher_candidate(root,{**packet,"row":{**row,"training_execution_allowed":True}})
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_HASH"):
+                register_teacher_candidate(root,{**packet,"record_sha256":"0"*64})
+            with patch.object(transport,"create_formal_owner_readers",return_value={}):
+                session=transport.CoreSession(root,{})
+                self.assertEqual(session.call("register_teacher_candidate",[packet])["status"],"ALREADY_REGISTERED")
+
     def test_eof_before_ready_is_reconnectable(self):
         with self.assertRaisesRegex(LearningAssetContractError,"SESSION_NOT_READY"):
             transport.CoreSession(pathlib.Path(".")).serve(io.BytesIO(),io.BytesIO())

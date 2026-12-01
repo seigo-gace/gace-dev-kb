@@ -18,7 +18,7 @@ import types
 
 from learning_asset_contract import LearningAssetContractError
 
-from learning_asset_store import create_formal_owner_readers, fail
+from learning_asset_store import create_formal_owner_readers, fail, register_teacher_candidate
 
 SCHEMA = "gace.kb.owner-transport/v1"
 MAX_FRAME = 16 * 1024 * 1024
@@ -29,6 +29,7 @@ OPS = {
     "read_next_formal_replay": 3,
     "read_consumed_student_practice": 3,
     "read_selected_student_practice": 3,
+    "register_teacher_candidate": 1,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
@@ -115,6 +116,7 @@ class CoreSession:
             callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
                                                        **callbacks)
+            self.readers["register_teacher_candidate"] = lambda packet: register_teacher_candidate(root, packet)
 
     def normalize_rows(self, rows, model):
         if self.normalizer is None:

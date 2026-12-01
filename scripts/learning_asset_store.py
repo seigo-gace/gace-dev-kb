@@ -637,6 +637,89 @@ def _register_raw(root,raw,expected_sha):
 
 
 
+def register_teacher_candidate(root: Path, packet):
+    """Intake one DQ synthetic, sandbox-bound candidate using the existing store.
+
+    The authenticated Core owner supplies the original DQ bytes and its
+    existing distill adapter projection. This is only candidate registration:
+    no training right, independent owner attestation, selection or optimizer
+    permission is issued here. Formal v2 rows still require the existing
+    read_rights and read_verified_row owners.
+    """
+    from learning_asset_original_intake import build_generic
+    if not isinstance(packet,dict) or set(packet)!={"schema","record_json","record_sha256","row"} or packet["schema"]!="gace.dq.teacher-candidate-return/v1":
+        fail("LEARNING_TEACHER_RETURN_INVALID")
+    raw=packet["record_json"]
+    if not isinstance(raw,str) or not 0<len(raw.encode())<=24000 or sha(raw.encode())!=packet["record_sha256"]:
+        fail("LEARNING_TEACHER_RETURN_SOURCE_HASH")
+    record=_json(raw.encode());row=packet["row"]
+    if not isinstance(record,dict) or not isinstance(row,dict):
+        fail("LEARNING_TEACHER_RETURN_INVALID")
+    rid=record.get("id")
+    hex64=lambda x:isinstance(x,str) and bool(re.fullmatch("[a-f0-9]{64}",x))
+    if (not isinstance(rid,str) or not re.fullmatch("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",rid)
+        or record.get("schema")!="debugai.interactive-teaching-kb-candidate/v1"
+        or record.get("topic")!="javascript" or record.get("training_eligible") is not True
+        or record.get("verdict")!="TEACHER_PASS" or record.get("verification")!="SANDBOX_PASS"
+        or not hex64(record.get("digest"))):
+        fail("LEARNING_TEACHER_RETURN_SOURCE_INVALID")
+    expected={"schema":"debugai.teacher-training-candidate/v1","source_schema":record["schema"],
+        "source_id":rid,"source_digest":record["digest"],"teacher_model":"deepseek/deepseek-v4.1-flash-1017",
+        "student_model":"Qwen/Qwen3.5-4B","dataset_split":"sft","interactive_topic":"javascript",
+        "interactive_verdict":"TEACHER_PASS","interactive_verification":"SANDBOX_PASS",
+        "training_execution_allowed":False,"execution_authority":"NONE","provenance":"interactive_teaching_kb",
+        "independent_check":"SANDBOX_BOUND","verification_status":"interactive_teaching_sandbox_pass"}
+    if any(row.get(k)!=v for k,v in expected.items()) or row.get("training_execution_allowed") is not False:
+        fail("LEARNING_TEACHER_RETURN_ROW_BINDING")
+    case="itc-javascript-"+rid
+    if row.get("case_id")!=case or row.get("scenario_group")!=case or row.get("scenario_family")!="interactive:javascript":
+        fail("LEARNING_TEACHER_RETURN_CASE_BINDING")
+    binding=record.get("evidence_binding");receipt=record.get("sandbox_evidence")
+    if not isinstance(binding,dict) or not isinstance(receipt,dict):
+        fail("LEARNING_TEACHER_RETURN_EVIDENCE_INVALID")
+    unit=binding.get("execution_unit")
+    code=record.get("student_answer",{}).get("code")
+    if (not isinstance(unit,dict) or not isinstance(code,str) or not code.strip()
+        or not hex64(binding.get("execution_unit_digest")) or row.get("execution_unit_digest")!=binding["execution_unit_digest"]
+        or row.get("student_execution_unit")!=unit or binding.get("candidate_sha256")!=sha(code.encode())
+        or unit.get("candidate_sha256")!=binding["candidate_sha256"] or receipt.get("candidate_sha256")!=binding["candidate_sha256"]
+        or not hex64(binding.get("test_sha256")) or receipt.get("test_sha256")!=binding["test_sha256"]
+        or unit.get("test_sha256")!=binding["test_sha256"] or receipt.get("execution_unit_digest")!=binding["execution_unit_digest"]
+        or receipt.get("pass") is not True or receipt.get("code")!=0 or receipt.get("timed_out") is not False
+        or receipt.get("assertion_count")!=9 or receipt.get("verified_assertion_count")!=9):
+        fail("LEARNING_TEACHER_RETURN_EVIDENCE_INVALID")
+    messages=row.get("messages")
+    if (not isinstance(messages,list) or len(messages)!=3
+        or any(not isinstance(m,dict) or set(m)!={"role","content"} or m["role"]!=role or not isinstance(m["content"],str)
+               for m,role in zip(messages,("system","user","assistant")))):
+        fail("LEARNING_TEACHER_RETURN_MESSAGES_INVALID")
+    task=_json(messages[1]["content"].encode());answer=_json(messages[2]["content"].encode())
+    if not isinstance(task,dict) or set(task)!={"task"} or not isinstance(answer,dict) or answer.get("correction")!=code:
+        fail("LEARNING_TEACHER_RETURN_ANSWER_BINDING")
+    task=task["task"]
+    if (not isinstance(task,dict) or task.get("case_id")!=case or task.get("data_class")!="SYNTHETIC_QUALIFICATION"
+        or not isinstance(task.get("instruction"),str) or not task["instruction"].strip()):
+        fail("LEARNING_TEACHER_RETURN_TASK_BINDING")
+    # Stable version from source identity, not mutable receipt timestamps.
+    # Exact existing source + projection is retained in the original archive;
+    # the practice projection exposes only the task, never teacher labels.
+    version="2."+str(int(rid.replace("-","")[:30],16))
+    original={"id":case,"instruction":task["instruction"],
+        "context":"Fixed synthetic JavaScript development exercise.",
+        "teacher_output":{"record_json":raw,"record_sha256":packet["record_sha256"],"row":row}}
+    member=(_dump(original)+"\n").encode()
+    name="candidates/teacher_sft.jsonl"
+    descriptors={name:{"role":"training_sft","source_id":"dq-"+rid,
+        "sha256":sha(member),"bytes":len(member),"count":1,
+        "lineage_sha256":[packet["record_sha256"],record["digest"],binding["candidate_sha256"],binding["test_sha256"]]}}
+    bundle=build_generic(version,descriptors,{name:member})
+    result=_register_raw(root,bundle,sha(bundle))
+    return {"schema":"gace.kb.teacher-candidate-return/v1","status":result["status"],
+        "asset_id":"original-v"+version+":"+case,"source_id":rid,"source_digest":record["digest"],
+        "archive_sha256":result["archive_sha256"],"registration_receipt":result["registration_receipt"],
+        "training_execution_authorized":False,"external_transmission_authorized":False}
+
+
 def register_original_manifest(root: Path, manifest_path: Path, expected_sha: str):
     """Register new original JSONL data via an exact manifest; no source edit."""
     from learning_asset_original_intake import GENERIC_SCHEMA, safe_jsonl_name, build_generic
