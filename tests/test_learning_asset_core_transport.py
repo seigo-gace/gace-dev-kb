@@ -277,13 +277,15 @@ class CoreTransportTests(unittest.TestCase):
             self.assertEqual(review["review_input"],source["review_input"])
             self.assertNotIn(revision["answer"],str(review))
             stored=get_candidate(root,first["asset_id"],include_local_review_payload=True)
-            row={"teacher_model":"deepseek/deepseek-v4.1-flash-1017","student_model":model,
+            row={"record_kind":"NATURAL_DIALOGUE","teacher_model":"deepseek/deepseek-v4.1-flash-1017","student_model":model,
                  "attempt_digest":revision["result_digest"],"candidate_digest":packet["candidate_digest"],
                  "test_digest":proof["test_digest"],"evidence_digest":proof["evidence_sha256"],
                  "messages":[{"role":"system","content":"Solve the problem"},
                              {"role":"user","content":_dump(source["review_input"])},
                              {"role":"assistant","content":revision["answer"]}],"assistant_targets":[2]}
             _bind_case_teacher_formal_row(stored,row)
+            with self.assertRaisesRegex(LearningAssetContractError,"FORMAL_BINDING"):
+                _bind_case_teacher_formal_row(stored,{**row,"record_kind":"MULTI_TURN","messages":[*row["messages"][:2],{"role":"assistant","content":"Unverified answer"},{"role":"user","content":"Unrelated guidance"},row["messages"][-1]],"assistant_targets":[4]})
             # A later verified round keeps the original task and initial
             # answer, but has its own settled effect and immutable identity.
             lineage={"parent_effect_id":rev["case_teacher_effect_id"],"parent_receipt_digest":rev["teacher_receipt_digest"],

@@ -192,7 +192,7 @@ def read_dq_case_feedback(packet,rubric,*,runner=subprocess.run):
 
 
 class CoreSession:
-    def __init__(self, root, authority=None):
+    def __init__(self, root, authority=None, *, teacher_only=False):
         self.receipt = None
         self.readers = None
         self.normalizer = None
@@ -206,7 +206,7 @@ class CoreSession:
             rubric_reader=callbacks.pop("read_case_rubric",None)
             callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
-                                                       **callbacks)
+                                                       teacher_only=teacher_only, **callbacks)
             if rubric_reader is not None:
                 def read_rubric(packet):
                     return read_case_teacher_rubric(root,packet,read_rights=callbacks["read_rights"],
@@ -319,7 +319,7 @@ def connect(root, *, authority_sha256=None, probe=False):
     if not probe and not authority_sha256:
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
     authority = None if authority_sha256 is None else load_authority(root, authority_sha256)
-    session = CoreSession(root, authority)
+    session = CoreSession(root, authority, teacher_only=True)
     ssh = Path(os.environ["WINDIR"]) / "System32" / "OpenSSH" / "ssh.exe"
     if not ssh.is_file():
         fail("LEARNING_CORE_EXISTING_SSH_UNAVAILABLE")

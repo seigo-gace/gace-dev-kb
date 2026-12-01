@@ -807,6 +807,26 @@ def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verifica
             "training_execution_authorized":False,"external_transmission_authorized":False}
 
 
+def project_case_teacher_messages(packet,proof,record_kind,system):
+    """Deterministic trainer projection; no grant or verifier receipt is issued."""
+    source,_=_validate_case_teacher_packet(packet)
+    _validate_case_teacher_verification(packet,proof)
+    if not isinstance(system,str) or not system.strip():
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+    messages=[{"role":"system","content":system},
+              {"role":"user","content":_dump(source["review_input"])}]
+    if source["kind"]=="recovery":
+        if record_kind!="RECOVERY":
+            fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+        messages.extend([{"role":"assistant","content":packet["initial"]["answer"]},
+                         {"role":"user","content":_dump({"case_specific_teacher_guidance":packet["teacher_guidance"],
+                           "task":"Correct the original answer using the supplied guidance. Preserve the original requirements."})}])
+    elif record_kind not in ("NATURAL_DIALOGUE","CODE_PATCH"):
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+    messages.append({"role":"assistant","content":packet["revision"]["answer"]})
+    return messages,[len(messages)-1]
+
+
 def _bind_case_teacher_formal_row(stored,row):
     """A formal row for a derived case must train the exact verified revision."""
     raw=stored["local_review_only"].get("teacher_output")
@@ -820,7 +840,11 @@ def _bind_case_teacher_formal_row(stored,row):
     _validate_case_teacher_verification(packet,receipt)
     revision=packet["revision"]
     messages=row.get("messages")
-    if (row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017"
+    if not isinstance(messages,list) or not messages or not isinstance(messages[0],dict):
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+    expected_messages,targets=project_case_teacher_messages(packet,receipt,row.get("record_kind"),messages[0].get("content"))
+    if (messages!=expected_messages or row.get("assistant_targets")!=targets
+            or row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017"
             or row.get("student_model")!=model
             or row.get("attempt_digest")!=revision["result_digest"]
             or row.get("candidate_digest")!=packet["candidate_digest"]
@@ -1546,7 +1570,7 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
 
 def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                                read_verified_row, normalize_rows, read_owner_consumption,
-                               read_independent_dev, read_coverage_decision=None, read_replay_queue=None):
+                               read_independent_dev, read_coverage_decision=None, read_replay_queue=None, teacher_only=False):
     """Compose the existing KB store with actual owner readers.
 
     This is an in-process adapter for the installed owner, not a network
@@ -1563,7 +1587,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
              asset_ids=selection["asset_ids"],target_model=selection["target_model"],
              evaluation_snapshot_sha256=selection["evaluation_snapshot_sha256"],policy_revision=selection["policy_revision"],
              read_rights=read_rights,read_verified_row=read_verified_row,normalize_rows=normalize_rows,
-             dev_holdout_digest=dev_digest,**({"full_replay":selection["full_replay"]} if "full_replay" in selection else {}))
+             dev_holdout_digest=dev_digest,teacher_only=teacher_only,**({"full_replay":selection["full_replay"]} if "full_replay" in selection else {}))
     def batch(job):
         fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
                 "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
@@ -1686,7 +1710,7 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
 
 def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,
                                    evaluation_snapshot_sha256, policy_revision,
-                                   read_rights, read_verified_row, normalize_rows, dev_holdout_digest=None, full_replay=None):
+                                   read_rights, read_verified_row, normalize_rows, dev_holdout_digest=None, full_replay=None, teacher_only=False):
     """Private owner-side reader for Core's existing formal worker contract.
 
     Callbacks must be composed by the existing authenticated rights and
@@ -1784,6 +1808,9 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
                 fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
             if row.get("teacher_model") is not None and row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017":
                 fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
+            if teacher_only and (row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017"
+                    or row.get("provenance")=="local_independently_verified"):
+                fail("LEARNING_FORMAL_TEACHER_ONLY_REQUIRED")
             _bind_case_teacher_formal_row(stored,row)
             _check_dev_label_leak(row.get("messages",[]),fingerprints)
             rows.append(_json(_dump(row).encode()));rights.append(decision);proofs.append(_json(_dump(proof).encode()))
