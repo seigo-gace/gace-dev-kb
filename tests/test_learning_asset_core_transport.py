@@ -160,6 +160,89 @@ class CoreTransportTests(unittest.TestCase):
                 session=transport.CoreSession(root,{})
                 self.assertEqual(session.call("register_teacher_candidate",[packet])["status"],"ALREADY_REGISTERED")
 
+    def test_general_case_teacher_return_requires_independent_owner_and_binds_formal_target(self):
+        import tempfile,time,json
+        from learning_asset_store import (_register_raw, _dump, sha, get_original_review_batch,
+            _bind_case_teacher_formal_row, get_candidate)
+        from learning_asset_original_intake import build_generic
+        digest=lambda v:sha(_dump(v).encode())
+        def hashed(v,k):return {**v,k:digest(v)}
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td);(root/"data").mkdir()
+            name="candidates/source.jsonl"
+            raw=(_dump({"id":"efficiency-fixture","instruction":"Find the redundant operation in this example.",
+                        "context":"An unrelated deterministic local fixture."})+"\\n").encode()
+            desc={name:{"role":"training_sft","source_id":"fixture-source","sha256":sha(raw),
+                        "bytes":len(raw),"count":1,"lineage_sha256":[]}}
+            bundle=build_generic("9.123",desc,{name:raw});_register_raw(root,bundle,sha(bundle))
+            source=get_original_review_batch(root,["original-v9.123:efficiency-fixture"])[0]
+            model="Qwen/Qwen3.5-4B"
+            base={"asset_id":source["asset_id"],"case_id":source["case_id"],"review_sha256":source["review_sha256"],
+                  "target_model":model,"prompt_sha256":"a"*64,"run_id":"fixture-run"}
+            common={"data_class":"LOCAL_ONLY","teacher_called":False,"quality_status":"NOT_INDEPENDENTLY_VERIFIED",
+                    "training_execution_authorized":False,"finish_reason":"stop",
+                    "weight_identity":{"gate_model":"qwen35","status":"NOT_VERIFIED"}}
+            initial=hashed({**common,"schema":"gace.ai-core.student-practice-result/v1","binding":base,
+                            "answer":"Initial wrong answer"},"result_digest")
+            guidance={"feedback":"The repeated action is unnecessary.","correction":"Remove the redundant operation.",
+                      "verification_criteria":"Compare independent outputs."}
+            rev={**base,"prompt_sha256":"b"*64,"baseline_result_digest":initial["result_digest"],
+                 "case_teacher_effect_id":"case-teacher-"+digest(["case-guidance-v1",initial["result_digest"]]),
+                 "case_teacher_guidance_digest":digest(guidance),"teacher_receipt_digest":"c"*64}
+            revision=hashed({**common,"schema":"gace.ai-core.guided-student-practice/v1","binding":rev,
+                             "case_specific_teacher_review":True,"answer":"Verified revised fixture answer"},"result_digest")
+            packet=hashed({"schema":"gace.dq.teacher-candidate-return/v2","source":source,"initial":initial,
+                           "teacher_guidance":guidance,"revision":revision,"data_class":"LOCAL_ONLY",
+                           "training_execution_authorized":False,"external_transmission_authorized":False},"candidate_digest")
+            now=int(time.time())
+            def rights(binding):
+                return {"schema":"gace.rights-confirmation.v1","binding":binding,"receipt_id":"fixture-local-right",
+                        "owner_id":"fixture-owner","evidence_sha256":"d"*64,"issued_at":now-10,
+                        "expires_at":now+1000,"revocation_state":"not_revoked","decision":"allowed"}
+            proof=hashed({"schema":"gace.kb.case-teacher-verification/v1","candidate_digest":packet["candidate_digest"],
+                          "source_review_sha256":source["review_sha256"],"revision_result_digest":revision["result_digest"],
+                          "owner_id":"fixture-independent","method":"INDEPENDENT_EVALUATION","test_digest":"e"*64,
+                          "evidence_sha256":"f"*64,"decision":"PASS"},"receipt_sha256")
+            callbacks=dict(read_selection=lambda *_:None,read_rights=rights,read_verified_row=lambda *_:None,
+                           read_independent_dev=lambda *_:None)
+            with self.assertRaisesRegex(LearningAssetContractError,"VERIFIER_NOT_CONNECTED"):
+                transport.CoreSession(root,callbacks).call("register_teacher_candidate",[packet])
+            def verifier(value):
+                self.assertEqual(value,packet)
+                return proof
+            session=transport.CoreSession(root,{**callbacks,"read_case_verification":verifier})
+            with self.assertRaisesRegex(LearningAssetContractError,"PACKET_INVALID"):
+                session.call("register_teacher_candidate",[{**packet,"teacher_guidance":{}}])
+            denied=hashed({**{k:v for k,v in proof.items() if k!="receipt_sha256"},"decision":"FAIL"},"receipt_sha256")
+            with self.assertRaisesRegex(LearningAssetContractError,"VERIFICATION_INVALID"):
+                transport.CoreSession(root,{**callbacks,"read_case_verification":lambda _:denied}).call("register_teacher_candidate",[packet])
+            self_proof=hashed({**{k:v for k,v in proof.items() if k!="receipt_sha256"},"owner_id":"deepseek"},"receipt_sha256")
+            with self.assertRaisesRegex(LearningAssetContractError,"VERIFIER_NOT_INDEPENDENT"):
+                transport.CoreSession(root,{**callbacks,"read_case_verification":lambda _:self_proof}).call("register_teacher_candidate",[packet])
+            first=session.call("register_teacher_candidate",[packet])
+            self.assertEqual(first["status"],"REGISTERED")
+            self.assertEqual(first["verification_receipt_sha256"],proof["receipt_sha256"])
+            self.assertFalse(first["training_execution_authorized"])
+            again=session.call("register_teacher_candidate",[packet])
+            self.assertEqual(again["status"],"ALREADY_REGISTERED")
+            self.assertEqual(first["asset_id"],again["asset_id"])
+            review=get_original_review_batch(root,[first["asset_id"]])[0]
+            self.assertEqual(review["review_input"],source["review_input"])
+            self.assertNotIn(revision["answer"],str(review))
+            stored=get_candidate(root,first["asset_id"],include_local_review_payload=True)
+            row={"teacher_model":"deepseek/deepseek-v4.1-flash-1017","student_model":model,
+                 "attempt_digest":revision["result_digest"],"candidate_digest":packet["candidate_digest"],
+                 "test_digest":proof["test_digest"],"evidence_digest":proof["evidence_sha256"],
+                 "messages":[{"role":"system","content":"Solve the problem"},
+                             {"role":"user","content":_dump(source["review_input"])},
+                             {"role":"assistant","content":revision["answer"]}],"assistant_targets":[2]}
+            _bind_case_teacher_formal_row(stored,row)
+            with self.assertRaisesRegex(LearningAssetContractError,"FORMAL_BINDING"):
+                _bind_case_teacher_formal_row(stored,{**row,"teacher_model":None})
+            with self.assertRaisesRegex(LearningAssetContractError,"FORMAL_BINDING"):
+                _bind_case_teacher_formal_row(stored,{**row,"messages":[*row["messages"][:2],
+                                                {"role":"assistant","content":initial["answer"]}]})
+
     def test_eof_before_ready_is_reconnectable(self):
         with self.assertRaisesRegex(LearningAssetContractError,"SESSION_NOT_READY"):
             transport.CoreSession(pathlib.Path(".")).serve(io.BytesIO(),io.BytesIO())

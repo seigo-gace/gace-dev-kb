@@ -637,7 +637,153 @@ def _register_raw(root,raw,expected_sha):
 
 
 
-def register_teacher_candidate(root: Path, packet):
+def _case_teacher_digest(value):
+    return sha(_dump(value).encode())
+
+
+def _case_teacher_hash(value):
+    return isinstance(value,str) and bool(re.fullmatch("[a-f0-9]{64}",value))
+
+
+def _validate_case_teacher_packet(packet):
+    """Bind a Core-owned complete trajectory, not a caller's quality verdict."""
+    fields={"schema","source","initial","teacher_guidance","revision","data_class",
+            "training_execution_authorized","external_transmission_authorized","candidate_digest"}
+    if (not isinstance(packet,dict) or set(packet)!=fields
+            or packet["schema"]!="gace.dq.teacher-candidate-return/v2"
+            or packet["data_class"]!="LOCAL_ONLY"
+            or packet["training_execution_authorized"] is not False
+            or packet["external_transmission_authorized"] is not False
+            or packet["candidate_digest"]!=_case_teacher_digest({k:v for k,v in packet.items() if k!="candidate_digest"})):
+        fail("LEARNING_CASE_TEACHER_PACKET_INVALID")
+    source,initial,guidance,revision=(packet[k] for k in ("source","initial","teacher_guidance","revision"))
+    if not all(isinstance(v,dict) for v in (source,initial,guidance,revision)):
+        fail("LEARNING_CASE_TEACHER_PACKET_INVALID")
+    if (source.get("schema")!="gace.kb.original-candidate-review-input.v1"
+            or source.get("authority")!="CANDIDATE_REVIEW_ONLY" or source.get("execution_authorized") is not False
+            or source.get("kind") not in ("sft","recovery")
+            or source.get("review_sha256")!=_case_teacher_digest({k:v for k,v in source.items() if k!="review_sha256"})):
+        fail("LEARNING_CASE_TEACHER_SOURCE_INVALID")
+    _id(source.get("asset_id"))
+    for record,schema in ((initial,"gace.ai-core.student-practice-result/v1"),
+                          (revision,"gace.ai-core.guided-student-practice/v1")):
+        if (record.get("schema")!=schema or record.get("data_class")!="LOCAL_ONLY"
+                or record.get("quality_status")!="NOT_INDEPENDENTLY_VERIFIED"
+                or record.get("teacher_called") is not False or record.get("training_execution_authorized") is not False
+                or record.get("finish_reason")!="stop" or not isinstance(record.get("answer"),str)
+                or not record["answer"].strip() or not isinstance(record.get("binding"),dict)
+                or not isinstance(record.get("weight_identity"),dict)
+                or record["weight_identity"].get("status") not in ("NOT_VERIFIED","PROMOTED_VERIFIED")
+                or record.get("result_digest")!=_case_teacher_digest({k:v for k,v in record.items() if k!="result_digest"})):
+            fail("LEARNING_CASE_TEACHER_STUDENT_INVALID")
+    base,rev=initial["binding"],revision["binding"]
+    model=base.get("target_model")
+    gate={"Qwen/Qwen3.5-4B":"qwen35","Qwen/Qwen2.5-Coder-7B-Instruct":"coder"}.get(model)
+    if (gate is None or any(r["weight_identity"].get("gate_model")!=gate for r in (initial,revision))
+            or any(base.get(k)!=source.get(k) for k in ("asset_id","case_id","review_sha256"))
+            or any(rev.get(k)!=v for k,v in base.items() if k!="prompt_sha256")
+            or not all(_case_teacher_hash(v) for v in (base.get("prompt_sha256"),rev.get("prompt_sha256"),rev.get("teacher_receipt_digest")))
+            or revision.get("case_specific_teacher_review") is not True
+            or rev.get("baseline_result_digest")!=initial["result_digest"]
+            or rev.get("case_teacher_effect_id")!="case-teacher-"+_case_teacher_digest(["case-guidance-v1",initial["result_digest"]])
+            or "guidance_digest" in rev
+            or set(guidance)!={"feedback","correction","verification_criteria"}
+            or not all(isinstance(v,str) and v.strip() and len(v.encode())<=6000 for v in guidance.values())
+            or rev.get("case_teacher_guidance_digest")!=_case_teacher_digest(guidance)):
+        fail("LEARNING_CASE_TEACHER_TRAJECTORY_BINDING")
+    return source,model
+
+
+def _validate_case_teacher_verification(packet,proof):
+    fields={"schema","candidate_digest","source_review_sha256","revision_result_digest","owner_id",
+            "method","test_digest","evidence_sha256","decision","receipt_sha256"}
+    source=packet["source"];revision=packet["revision"]
+    if (not isinstance(proof,dict) or set(proof)!=fields
+            or proof["schema"]!="gace.kb.case-teacher-verification/v1"
+            or proof["candidate_digest"]!=packet["candidate_digest"]
+            or proof["source_review_sha256"]!=source["review_sha256"]
+            or proof["revision_result_digest"]!=revision["result_digest"]
+            or proof["decision"]!="PASS" or proof["method"] not in ("SANDBOX","INDEPENDENT_EVALUATION")
+            or not all(_case_teacher_hash(proof[k]) for k in ("test_digest","evidence_sha256","receipt_sha256"))
+            or proof["receipt_sha256"]!=_case_teacher_digest({k:v for k,v in proof.items() if k!="receipt_sha256"})):
+        fail("LEARNING_CASE_TEACHER_VERIFICATION_INVALID")
+    _id(proof["owner_id"])
+    if proof["owner_id"].casefold() in ("self","anonymous","teacher_model","deepseek","qwen35","coder",
+            "qwen/qwen3.5-4b","qwen/qwen2.5-coder-7b-instruct","deepseek/deepseek-v4.1-flash-1017"):
+        fail("LEARNING_CASE_TEACHER_VERIFIER_NOT_INDEPENDENT")
+
+
+def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verification):
+    """Reuse the existing private owner and candidate archive for general KB cases.
+
+    The pinned independent verifier must read actual evidence for this exact
+    trajectory (including the Core teacher ledger). A PASS supplied by the
+    caller or by the teacher itself is never accepted. The new archive is
+    still only a candidate; existing rights and formal v2 owner checks apply.
+    """
+    from learning_asset_original_intake import build_generic
+    if not callable(read_rights) or not callable(read_case_verification):
+        fail("LEARNING_CASE_TEACHER_VERIFIER_NOT_CONNECTED")
+    packet=_json(_dump(packet).encode())
+    source,model=_validate_case_teacher_packet(packet)
+    reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
+    if reviews!=[source]:
+        fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+    proof=_json(_dump(read_case_verification(_json(_dump(packet).encode()))).encode())
+    _validate_case_teacher_verification(packet,proof)
+    # Preserve exact original task and the whole trajectory. Store the latter
+    # as serialized private evidence so the label-free projection cannot
+    # accidentally expose the initial/revised answers or teacher guidance.
+    candidate=packet["candidate_digest"]
+    version="3."+str(int(candidate[:30],16))
+    case="dq-case-"+candidate
+    original={"id":case,**source["review_input"],
+              "teacher_output":{"packet_json":_dump(packet),"verification_json":_dump(proof)}}
+    member=(_dump(original)+"\\n").encode()
+    name="candidates/teacher_case.jsonl"
+    descriptors={name:{"role":"training_"+source["kind"],"source_id":case,
+        "sha256":sha(member),"bytes":len(member),"count":1,
+        "lineage_sha256":[source["archive_sha256"],source["source_sha256"],source["review_sha256"],
+                         candidate,packet["initial"]["result_digest"],packet["revision"]["result_digest"],
+                         packet["revision"]["binding"]["teacher_receipt_digest"],proof["receipt_sha256"]]}}
+    bundle=build_generic(version,descriptors,{name:member})
+    result=_register_raw(root,bundle,sha(bundle))
+    return {"schema":"gace.kb.teacher-candidate-return/v2","status":result["status"],
+            "asset_id":"original-v"+version+":"+case,"source_asset_id":source["asset_id"],
+            "candidate_digest":candidate,"verification_receipt_sha256":proof["receipt_sha256"],
+            "archive_sha256":result["archive_sha256"],"registration_receipt":result["registration_receipt"],
+            "training_execution_authorized":False,"external_transmission_authorized":False}
+
+
+def _bind_case_teacher_formal_row(stored,row):
+    """A formal row for a derived case must train the exact verified revision."""
+    raw=stored["local_review_only"].get("teacher_output")
+    if not isinstance(raw,dict) or "packet_json" not in raw:
+        return
+    if set(raw)!={"packet_json","verification_json"} or not all(isinstance(v,str) for v in raw.values()):
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+    packet=_json(raw["packet_json"].encode())
+    source,model=_validate_case_teacher_packet(packet)
+    receipt=_json(raw["verification_json"].encode())
+    _validate_case_teacher_verification(packet,receipt)
+    revision=packet["revision"]
+    messages=row.get("messages")
+    if (row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017"
+            or row.get("student_model")!=model
+            or row.get("attempt_digest")!=revision["result_digest"]
+            or row.get("candidate_digest")!=packet["candidate_digest"]
+            or row.get("test_digest")!=receipt["test_digest"]
+            or row.get("evidence_digest")!=receipt["evidence_sha256"]
+            or not isinstance(messages,list) or len(messages)<3
+            or any(not isinstance(m,dict) for m in messages)
+            or messages[1].get("role")!="user" or not isinstance(messages[1].get("content"),str)
+            or _json(messages[1]["content"].encode())!=source["review_input"]
+            or messages[-1]!={"role":"assistant","content":revision["answer"]}
+            or row.get("assistant_targets")!=[len(messages)-1]):
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+
+
+def register_teacher_candidate(root: Path, packet, *, read_rights=None, read_case_verification=None):
     """Intake one DQ synthetic, sandbox-bound candidate using the existing store.
 
     The authenticated Core owner supplies the original DQ bytes and its
@@ -646,6 +792,9 @@ def register_teacher_candidate(root: Path, packet):
     permission is issued here. Formal v2 rows still require the existing
     read_rights and read_verified_row owners.
     """
+    if isinstance(packet,dict) and packet.get("schema")=="gace.dq.teacher-candidate-return/v2":
+        return register_case_teacher_candidate(root,packet,read_rights=read_rights,
+                                               read_case_verification=read_case_verification)
     from learning_asset_original_intake import build_generic
     if not isinstance(packet,dict) or set(packet)!={"schema","record_json","record_sha256","row"} or packet["schema"]!="gace.dq.teacher-candidate-return/v1":
         fail("LEARNING_TEACHER_RETURN_INVALID")
@@ -1583,6 +1732,7 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
                 fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
             if row.get("teacher_model") is not None and row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017":
                 fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
+            _bind_case_teacher_formal_row(stored,row)
             _check_dev_label_leak(row.get("messages",[]),fingerprints)
             rows.append(_json(_dump(row).encode()));rights.append(decision);proofs.append(_json(_dump(proof).encode()))
         # The pinned existing Core adapter computes its own canonical

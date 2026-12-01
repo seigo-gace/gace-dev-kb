@@ -100,6 +100,8 @@ def load_authority(root, expected):
     readers={name: pinned(name) for name in CALLBACKS}
     if hasattr(module,"read_replay_queue"):
         readers["read_replay_queue"]=pinned("read_replay_queue")
+    if hasattr(module,"read_case_verification"):
+        readers["read_case_verification"]=pinned("read_case_verification")
     return readers
 
 
@@ -114,10 +116,12 @@ class CoreSession:
                     fail("LEARNING_FORMAL_CONSUMPTION_BINDING")
                 return json.loads(json.dumps(self.receipt, allow_nan=False))
             callbacks = dict(authority)
+            case_verifier=callbacks.pop("read_case_verification",None)
             callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
                                                        **callbacks)
-            self.readers["register_teacher_candidate"] = lambda packet: register_teacher_candidate(root, packet)
+            self.readers["register_teacher_candidate"] = lambda packet: register_teacher_candidate(
+                root,packet,read_rights=callbacks.get("read_rights"),read_case_verification=case_verifier)
 
     def normalize_rows(self, rows, model):
         if self.normalizer is None:
