@@ -143,7 +143,7 @@ class CoreTransportTests(unittest.TestCase):
                 result=rights(binding)
                 result["binding"]={**binding,"purpose":"local_learning","provider":None}
                 return result
-            with self.assertRaisesRegex(LearningAssetContractError,"RECEIPT_BINDING_MISMATCH"):
+            with self.assertRaisesRegex(LearningAssetContractError,"LEARNING_RIGHTS_BINDING_MISMATCH"):
                 transport.CoreSession(root,{**callbacks,"read_rights":local_only}).call("read_teacher_case_input",args)
             n=[0]
             def revoked(binding):
