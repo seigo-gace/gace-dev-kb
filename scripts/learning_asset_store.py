@@ -1016,9 +1016,93 @@ def read_bound_core_consumption_ack(root: Path, *, binding):
             "binding":value["binding"],"consumption_digest":value["consumption_digest"]}
 
 
+def read_next_formal_replay(root: Path, *, target_model, parent_version, parent_consumption_digest,
+                            read_queue, read_selection):
+    """Resolve one successor from the existing owner's pre-reviewed version queue.
+
+    Read-only: no grant, verification proof, dataset snapshot or dispatch is
+    issued here. The normal prepare/batch path revalidates each approved row.
+    A queue is provisioned once by the owner, not rewritten by every run.
+    """
+    _id(parent_version)
+    if target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct"):
+        fail("LEARNING_FORMAL_TARGET_MODEL_INVALID")
+    if not isinstance(parent_consumption_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",parent_consumption_digest):
+        fail("LEARNING_FORMAL_REPLAY_BINDING")
+    if not callable(read_queue) or not callable(read_selection):
+        fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    queue=_json(_dump(read_queue(target_model)).encode())
+    if not isinstance(queue,list) or not queue or len(queue)>128:
+        fail("LEARNING_FORMAL_REPLAY_QUEUE_INVALID")
+    versions=[]
+    for entry in queue:
+        if (not isinstance(entry,dict) or set(entry)!={"dataset_version","dev_holdout_digest"}
+                or not isinstance(entry["dev_holdout_digest"],str)
+                or not re.fullmatch(r"[a-f0-9]{64}",entry["dev_holdout_digest"])):
+            fail("LEARNING_FORMAL_REPLAY_QUEUE_INVALID")
+        versions.append(_id(entry["dataset_version"]))
+    if len(versions)!=len(set(versions)) or parent_version not in versions:
+        fail("LEARNING_FORMAL_REPLAY_QUEUE_INVALID")
+    with closing(_connect(root)) as db:
+        db.execute("BEGIN")
+        parent=_formal_snapshot(db,parent_version)
+        if parent["target_model"]!=target_model or parent.get("dev_holdout_digest")!=queue[versions.index(parent_version)]["dev_holdout_digest"]:
+            fail("LEARNING_FORMAL_REPLAY_BINDING")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_consumptions'").fetchone():
+            fail("LEARNING_FORMAL_REPLAY_PARENT_NOT_CONSUMED")
+        row=db.execute("SELECT consumption_digest,metadata FROM formal_training_consumptions WHERE version=?",(parent_version,)).fetchone()
+        if row is None or row[0]!=parent_consumption_digest:
+            fail("LEARNING_FORMAL_REPLAY_PARENT_NOT_CONSUMED")
+        receipt=_json(row[1].encode())
+        _validate_formal_consumption(parent,receipt)
+        if receipt["consumption_digest"]!=row[0]:
+            fail("LEARNING_FORMAL_CONSUMPTION_HASH")
+        # A later consumed or unrelated outstanding batch is not a reason to
+        # silently rewind the queue or create another concurrent successor.
+        for (version,) in db.execute("SELECT version FROM formal_training_consumptions WHERE model=?",(target_model,)):
+            if version in versions[versions.index(parent_version)+1:]:
+                fail("LEARNING_FORMAL_REPLAY_PARENT_STALE")
+        index=versions.index(parent_version)+1
+        if index==len(queue):
+            if _json(_dump(read_queue(target_model)).encode())!=queue:
+                fail("LEARNING_FORMAL_REPLAY_QUEUE_CHANGED")
+            return None
+        entry=queue[index]
+        version=entry["dataset_version"]
+        request={"dataset_version":version,"target_model":target_model,"dev_holdout_digest":entry["dev_holdout_digest"]}
+        selection=_json(_dump(read_selection(request)).encode())
+        fields={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision","full_replay"}
+        if (not isinstance(selection,dict) or set(selection)!=fields
+                or selection["dataset_version"]!=version or selection["target_model"]!=target_model
+                or selection["full_replay"]!={"dataset_version":parent_version,"consumption_digest":parent_consumption_digest}
+                or entry["dev_holdout_digest"]!=parent.get("dev_holdout_digest")
+                or not isinstance(selection["asset_ids"],list)):
+            fail("LEARNING_FORMAL_REPLAY_BINDING")
+        for aid in selection["asset_ids"]:_id(aid)
+        if len(set(selection["asset_ids"]))!=len(selection["asset_ids"]):
+            fail("LEARNING_STORE_BATCH_DUPLICATE_ID")
+        if not set(parent["asset_ids"])<set(selection["asset_ids"]):
+            fail("LEARNING_FORMAL_REPLAY_BINDING")
+        _id(selection["policy_revision"])
+        if not isinstance(selection["evaluation_snapshot_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",selection["evaluation_snapshot_sha256"]):
+            fail("LEARNING_FORMAL_EVALUATION_SNAPSHOT_INVALID")
+        # Existing prepared snapshot must agree, never replace it.
+        for (other,) in db.execute("SELECT version FROM formal_training_snapshots WHERE version NOT IN (SELECT version FROM formal_training_consumptions)"):
+            old=_formal_snapshot(db,other)
+            if old["target_model"]!=target_model:continue
+            if other!=version:
+                fail("LEARNING_FORMAL_REPLAY_OUTSTANDING_BATCH")
+            if any(old.get(k)!=value for k,value in selection.items()) or old.get("dev_holdout_digest")!=entry["dev_holdout_digest"]:
+                fail("LEARNING_FORMAL_SNAPSHOT_CONFLICT")
+        if (_json(_dump(read_queue(target_model)).encode())!=queue
+                or _json(_dump(read_selection(request)).encode())!=selection):
+            fail("LEARNING_FORMAL_REPLAY_QUEUE_CHANGED")
+        return {**request,"parent_version":parent_version,"parent_consumption_digest":parent_consumption_digest}
+
+
 def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                                read_verified_row, normalize_rows, read_owner_consumption,
-                               read_independent_dev, read_coverage_decision=None):
+                               read_independent_dev, read_coverage_decision=None, read_replay_queue=None):
     """Compose the existing KB store with actual owner readers.
 
     This is an in-process adapter for the installed owner, not a network
@@ -1138,9 +1222,15 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if _json(_dump(read_coverage_decision(need_digest)).encode())!=value or value["expires_at"]<=int(time.time()):
             fail("LEARNING_AUTO_COVERAGE_CHANGED")
         return value
-    return {"prepare_formal_batch":prepare,"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
-            "record_kb_consumption":record,"read_kb_consumption":read_ack,
-            "read_auto_coverage":coverage}
+    readers={"prepare_formal_batch":prepare,"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
+             "record_kb_consumption":record,"read_kb_consumption":read_ack,
+             "read_auto_coverage":coverage}
+    if read_replay_queue is not None:
+        if not callable(read_replay_queue):fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+        readers["read_next_formal_replay"]=lambda model,parent,digest:read_next_formal_replay(
+            root,target_model=model,parent_version=parent,parent_consumption_digest=digest,
+            read_queue=read_replay_queue,read_selection=read_selection)
+    return readers
 
 
 def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,

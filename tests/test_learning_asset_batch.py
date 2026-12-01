@@ -108,6 +108,38 @@ class CandidateBatchTests(unittest.TestCase):
             return value
         with self.assertRaisesRegex(LearningAssetContractError,"CONSUMPTION_CONFLICT"):
             record(changed)
+        # The existing owner queue automatically resolves the successor
+        # using the actual committed consumption record, not caller rows.
+        # This legacy fixture omits a DEV binding; a real next selection must
+        # reject it. Install a fully bound test snapshot, then exercise retry.
+        with closing(store._connect(self.root)) as db:
+            updated={**snapshot,"dev_holdout_digest":"1"*64}
+            raw=store._dump(updated)
+            db.execute("UPDATE formal_training_snapshots SET snapshot_sha=?,metadata=? WHERE version=?",
+                       (store.sha(raw.encode()),raw,version))
+            db.commit()
+        queue=[{"dataset_version":version,"dev_holdout_digest":"1"*64},
+               {"dataset_version":"next-v2","dev_holdout_digest":"1"*64}]
+        selection={"dataset_version":"next-v2","target_model":model,"asset_ids":self.ids,
+                   "evaluation_snapshot_sha256":"a"*64,"policy_revision":"policy-v1",
+                   "full_replay":{"dataset_version":version,"consumption_digest":read(version,"a"*64)["consumption_digest"]}}
+        args={"target_model":model,"parent_version":version,"parent_consumption_digest":read(version,"a"*64)["consumption_digest"],
+              "read_queue":lambda _:queue,"read_selection":lambda _:selection}
+        expected={"dataset_version":"next-v2","target_model":model,"dev_holdout_digest":"1"*64,
+                  "parent_version":version,"parent_consumption_digest":args["parent_consumption_digest"]}
+        self.assertEqual(store.read_next_formal_replay(self.root,**args),expected)
+        self.assertEqual(store.read_next_formal_replay(self.root,**args),expected)
+        with self.assertRaisesRegex(LearningAssetContractError,"REPLAY_PARENT_NOT_CONSUMED"):
+            store.read_next_formal_replay(self.root,**{**args,"parent_consumption_digest":"0"*64})
+        with self.assertRaisesRegex(LearningAssetContractError,"REPLAY_BINDING"):
+            store.read_next_formal_replay(self.root,**{**args,"read_selection":lambda _:{**selection,"asset_ids":[self.ids[0]]}})
+        self.assertIsNone(store.read_next_formal_replay(self.root,**{**args,"read_queue":lambda _:queue[:1]}))
+        # Restore the legacy fixture for the pre-existing regression below.
+        with closing(store._connect(self.root)) as db:
+            raw=store._dump(snapshot)
+            db.execute("UPDATE formal_training_snapshots SET snapshot_sha=?,metadata=? WHERE version=?",
+                       (store.sha(raw.encode()),raw,version))
+            db.commit()
         # Explicit full replay must be a new strict superset, bound to an
         # actual consumed parent. Neither renamed duplicates nor invented
         # consumption digests authorize replay.

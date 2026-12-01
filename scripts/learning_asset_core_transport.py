@@ -26,6 +26,7 @@ MAX_SOURCE = 1024 * 1024
 OPS = {
     "probe": 0, "prepare_formal_batch": 3, "read_authorized_verified_batch": 1, "read_dev_holdout": 2,
     "read_kb_consumption": 1, "record_kb_consumption": 2, "read_auto_coverage": 1,
+    "read_next_formal_replay": 3,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
@@ -92,7 +93,10 @@ def load_authority(root, expected):
             pinned_source(root, expected)
             return result
         return read
-    return {name: pinned(name) for name in CALLBACKS}
+    readers={name: pinned(name) for name in CALLBACKS}
+    if hasattr(module,"read_replay_queue"):
+        readers["read_replay_queue"]=pinned("read_replay_queue")
+    return readers
 
 
 class CoreSession:
@@ -139,6 +143,7 @@ class CoreSession:
                 return self.readers[op](binding)
             finally:
                 self.receipt = None
+        if op not in self.readers:fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
         return self.readers[op](*args)
 
     def serve(self, source, sink):
