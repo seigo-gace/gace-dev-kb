@@ -1316,8 +1316,10 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
     def read_grant(binding):
         try:
             return _json(_dump(read_rights(binding)).encode())
-        except KeyError:
-            fail("LEARNING_TEACHER_TRANSMISSION_RIGHT_NOT_FOUND")
+        except KeyError as exc:
+            if exc.args==(binding["asset_id"],):
+                fail("LEARNING_TEACHER_TRANSMISSION_RIGHT_NOT_FOUND")
+            fail("LEARNING_TEACHER_TRANSMISSION_OWNER_ERROR")
     def project(stored,aid):
         record=stored["metadata"]
         review=_project_original_review(stored,aid)

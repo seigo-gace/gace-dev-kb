@@ -108,12 +108,13 @@ class CoreTransportTests(unittest.TestCase):
             from learning_asset_store import create_formal_owner_readers
             import time
             calls=[]
+            now=int(time.time())
             def rights(binding):
                 calls.append(binding)
                 return {"schema":"gace.rights-confirmation.v1","binding":binding,
                         "receipt_id":"fixture-right","owner_id":"fixture-owner",
-                        "evidence_sha256":"e"*64,"issued_at":int(time.time())-10,
-                        "expires_at":int(time.time())+1000,"revocation_state":"not_revoked",
+                        "evidence_sha256":"e"*64,"issued_at":now-10,
+                        "expires_at":now+1000,"revocation_state":"not_revoked",
                         "decision":"allowed"}
             callbacks=dict(read_selection=lambda *_:None,read_rights=rights,
                 read_verified_row=lambda *_:None,read_independent_dev=lambda *_:None,
