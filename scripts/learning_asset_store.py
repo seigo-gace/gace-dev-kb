@@ -1297,6 +1297,50 @@ def read_selected_student_practice(root: Path, *, target_model, dataset_version,
     return {**body,"practice_digest":sha(_dump(body).encode())}
 
 
+def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256, read_rights):
+    """Read the exact label-free task through the existing private rights owner.
+
+    A local practice right is not an external transmission right. This reader
+    cannot grant paid execution, classify data as synthetic, or authorize any
+    student answer for disclosure. The paid owner must separately authorize
+    the complete request; the KB supplies only the bound source input.
+    """
+    import time
+    from learning_asset_contract import validate_rights_readback_shape
+    _id(asset_id)
+    if (target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")
+            or not isinstance(review_sha256,str) or not re.fullmatch(r"[a-f0-9]{64}",review_sha256)
+            or not callable(read_rights)):
+        fail("LEARNING_TEACHER_INPUT_BINDING_INVALID")
+    provider="deepseek/deepseek-v4.1-flash-1017"
+    def read_grant(binding):
+        try:
+            return _json(_dump(read_rights(binding)).encode())
+        except KeyError:
+            fail("LEARNING_TEACHER_TRANSMISSION_RIGHT_NOT_FOUND")
+    def project(stored,aid):
+        record=stored["metadata"]
+        review=_project_original_review(stored,aid)
+        if review["review_sha256"]!=review_sha256:
+            fail("LEARNING_TEACHER_INPUT_SOURCE_CHANGED")
+        binding=rights_readback_binding(record,purpose="external_teacher_transmission",
+                                        target_model=target_model,provider=provider)
+        grant=read_grant(binding)
+        validate_rights_readback_shape(record,grant,purpose="external_teacher_transmission",
+                                      target_model=target_model,provider=provider,now=int(time.time()))
+        return record,review,grant
+    record,review,grant=_read_candidate_batch(root,[asset_id],projector=project)[0]
+    current=read_grant(grant["binding"])
+    if current!=grant:
+        fail("LEARNING_TEACHER_INPUT_RIGHT_CHANGED")
+    validate_rights_readback_shape(record,current,purpose="external_teacher_transmission",
+                                  target_model=target_model,provider=provider,now=int(time.time()))
+    body={"schema":"gace.kb.teacher-case-input/v1","source":review,"source_rights_receipt":grant,
+          "provider":provider,"target_model":target_model,
+          "paid_execution_authorized":False,"training_execution_authorized":False}
+    return {**body,"input_digest":sha(_dump(body).encode())}
+
+
 def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                                read_verified_row, normalize_rows, read_owner_consumption,
                                read_independent_dev, read_coverage_decision=None, read_replay_queue=None):
@@ -1422,6 +1466,8 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
     readers={"prepare_formal_batch":prepare,"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
              "record_kb_consumption":record,"read_kb_consumption":read_ack,
              "read_auto_coverage":coverage,
+             "read_teacher_case_input":lambda model,asset,review:read_teacher_case_input(
+                 root,target_model=model,asset_id=asset,review_sha256=review,read_rights=read_rights),
              "read_consumed_student_practice":lambda model,version,digest:read_consumed_student_practice(
                  root,target_model=model,dataset_version=version,consumption_digest=digest,read_rights=read_rights),
              "read_selected_student_practice":lambda model,version,digest:read_selected_student_practice(

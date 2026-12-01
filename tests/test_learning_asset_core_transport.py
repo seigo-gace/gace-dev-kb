@@ -103,6 +103,54 @@ class CoreTransportTests(unittest.TestCase):
             review=get_original_review_batch(root,[first["asset_id"]])[0]
             self.assertEqual(set(review["review_input"]),{"instruction","context"})
             self.assertNotIn(code,str(review))
+            # Source input authorization is purpose-specific; a candidate or a
+            # local-only grant never supplies external teacher admission.
+            from learning_asset_store import create_formal_owner_readers
+            import time
+            calls=[]
+            def rights(binding):
+                calls.append(binding)
+                return {"schema":"gace.rights-confirmation.v1","binding":binding,
+                        "receipt_id":"fixture-right","owner_id":"fixture-owner",
+                        "evidence_sha256":"e"*64,"issued_at":int(time.time())-10,
+                        "expires_at":int(time.time())+1000,"revocation_state":"not_revoked",
+                        "decision":"allowed"}
+            callbacks=dict(read_selection=lambda *_:None,read_rights=rights,
+                read_verified_row=lambda *_:None,read_independent_dev=lambda *_:None,
+                read_coverage_decision=lambda *_:None)
+            session=transport.CoreSession(root,callbacks)
+            model="Qwen/Qwen3.5-4B"
+            args=[model,first["asset_id"],review["review_sha256"]]
+            result=session.call("read_teacher_case_input",args)
+            self.assertEqual(result["source"],review)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(calls[0],calls[1])
+            self.assertEqual(calls[0]["purpose"],"external_teacher_transmission")
+            self.assertEqual(calls[0]["provider"],row["teacher_model"])
+            self.assertFalse(result["paid_execution_authorized"])
+            self.assertFalse(result["training_execution_authorized"])
+            self.assertNotIn(code,str(result))
+            from learning_asset_store import _dump,sha
+            self.assertEqual(result["input_digest"],sha(_dump({k:v for k,v in result.items() if k!="input_digest"}).encode()))
+            with self.assertRaisesRegex(LearningAssetContractError,"INPUT_SOURCE_CHANGED"):
+                session.call("read_teacher_case_input",[model,first["asset_id"],"0"*64])
+            def missing(binding):
+                raise KeyError(binding["asset_id"])
+            with self.assertRaisesRegex(LearningAssetContractError,"TRANSMISSION_RIGHT_NOT_FOUND"):
+                transport.CoreSession(root,{**callbacks,"read_rights":missing}).call("read_teacher_case_input",args)
+            def local_only(binding):
+                result=rights(binding)
+                result["binding"]={**binding,"purpose":"local_learning","provider":None}
+                return result
+            with self.assertRaisesRegex(LearningAssetContractError,"RECEIPT_BINDING_MISMATCH"):
+                transport.CoreSession(root,{**callbacks,"read_rights":local_only}).call("read_teacher_case_input",args)
+            n=[0]
+            def revoked(binding):
+                result=rights(binding);n[0]+=1
+                if n[0]==2:result["revocation_state"]="revoked"
+                return result
+            with self.assertRaisesRegex(LearningAssetContractError,"INPUT_RIGHT_CHANGED"):
+                transport.CoreSession(root,{**callbacks,"read_rights":revoked}).call("read_teacher_case_input",args)
             with self.assertRaisesRegex(LearningAssetContractError,"ROW_BINDING"):
                 register_teacher_candidate(root,{**packet,"row":{**row,"training_execution_allowed":True}})
             with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_HASH"):

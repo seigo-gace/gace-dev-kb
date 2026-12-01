@@ -30,6 +30,7 @@ OPS = {
     "read_consumed_student_practice": 3,
     "read_selected_student_practice": 3,
     "register_teacher_candidate": 1,
+    "read_teacher_case_input": 3,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
