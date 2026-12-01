@@ -233,6 +233,13 @@ class CoreTransportTests(unittest.TestCase):
                 "criteria":[{**rubric["criteria"][0],"status":"FAIL"}],
                 "data_class":"LOCAL_ONLY","paid_execution_authorized":False,
                 "training_execution_authorized":False,"external_transmission_authorized":False},"feedback_digest")
+            for outcome in (dq_proof,rejected):
+                with patch.object(transport,"evaluate_dq_case_candidate",return_value=outcome) as dq:
+                    self.assertEqual(connected.call("evaluate_case_teacher_candidate",[packet]),outcome)
+                    dq.assert_called_once_with(packet,rubric)
+            with patch.object(transport,"evaluate_dq_case_candidate",return_value={"decision":"PASS"}):
+                with self.assertRaises(LearningAssetContractError):
+                    connected.call("evaluate_case_teacher_candidate",[packet])
             with patch.object(transport,"read_dq_case_feedback",return_value=feedback) as dq:
                 self.assertEqual(connected.call("read_case_teacher_feedback",[packet]),feedback)
                 dq.assert_called_once_with(packet,rubric)

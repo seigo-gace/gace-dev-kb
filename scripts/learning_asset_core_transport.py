@@ -34,6 +34,7 @@ OPS = {
     "read_teacher_case_input": 3,
     "read_case_teacher_rubric": 1,
     "read_case_teacher_feedback": 1,
+    "evaluate_case_teacher_candidate": 1,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
@@ -117,7 +118,7 @@ def _read_dq_case_result(packet,rubric,*,mode,runner=subprocess.run):
     identity. No new remote listener, credentials, arbitrary shell or paid
     inference. The fixed read mode never starts a missing evaluation.
     """
-    if mode not in ("read","read-failure"):
+    if mode not in ("read","read-failure","evaluate"):
         fail("LEARNING_CASE_TEACHER_VERIFICATION_MODE_INVALID")
     if os.name!="nt":
         fail("LEARNING_CASE_TEACHER_WINDOWS_OWNER_REQUIRED")
@@ -131,7 +132,7 @@ def _read_dq_case_result(packet,rubric,*,mode,runner=subprocess.run):
              "independent-chat-20261128-debug-ai-1","node",
              "/app/server/command-module/teaching-case-evaluation.cjs",mode]
     try:
-        result=runner(command,input=payload,capture_output=True,timeout=45,check=False)
+        result=runner(command,input=payload,capture_output=True,timeout=100 if mode=="evaluate" else 45,check=False)
         if result.returncode!=0 or not 0<len(result.stdout)<=(256*1024 if mode=="read-failure" else 16384):
             fail("LEARNING_CASE_TEACHER_VERIFICATION_NOT_AVAILABLE")
         proof=json.loads(result.stdout)
@@ -171,6 +172,19 @@ def _validate_dq_case_feedback(packet,rubric,value):
     return value
 
 
+def evaluate_dq_case_candidate(packet,rubric,*,runner=subprocess.run):
+    """Invoke only the existing independent local DQ reviewer.
+    This is not the KB's quality decision or an external teaching grant.
+    """
+    proof=_read_dq_case_result(packet,rubric,mode="evaluate",runner=runner)
+    decision=proof.get("decision") if isinstance(proof,dict) else None
+    _validate_case_teacher_verification(packet,proof,expected_decision=decision)
+    if (proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]
+            or proof["method"]!=rubric["method"]):
+        fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+    return proof
+
+
 def read_dq_case_feedback(packet,rubric,*,runner=subprocess.run):
     """Read only the immutable independent FAIL, never re-run inference."""
     value=_read_dq_case_result(packet,rubric,mode="read-failure",runner=runner)
@@ -205,6 +219,16 @@ class CoreSession:
                     if read_rubric(packet)!=rubric:fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
                     return value
                 self.readers["read_case_teacher_feedback"]=read_feedback
+                def evaluate_candidate(packet):
+                    rubric=read_rubric(packet)
+                    proof=evaluate_dq_case_candidate(packet,rubric)
+                    decision=proof.get("decision") if isinstance(proof,dict) else None
+                    _validate_case_teacher_verification(packet,proof,expected_decision=decision)
+                    if (proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]
+                            or proof["method"]!=rubric["method"] or read_rubric(packet)!=rubric):
+                        fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+                    return proof
+                self.readers["evaluate_case_teacher_candidate"]=evaluate_candidate
                 if case_verifier is None:
                     def case_verifier(packet):
                         rubric=read_rubric(packet)
