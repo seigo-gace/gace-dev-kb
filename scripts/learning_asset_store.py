@@ -694,7 +694,7 @@ def _validate_case_teacher_packet(packet):
     return source,model
 
 
-def _validate_case_teacher_verification(packet,proof):
+def _validate_case_teacher_verification(packet,proof,*,expected_decision="PASS"):
     fields={"schema","candidate_digest","source_review_sha256","revision_result_digest","owner_id",
             "method","test_digest","evidence_sha256","decision","receipt_sha256"}
     source=packet["source"];revision=packet["revision"]
@@ -703,7 +703,7 @@ def _validate_case_teacher_verification(packet,proof):
             or proof["candidate_digest"]!=packet["candidate_digest"]
             or proof["source_review_sha256"]!=source["review_sha256"]
             or proof["revision_result_digest"]!=revision["result_digest"]
-            or proof["decision"]!="PASS" or proof["method"] not in ("SANDBOX","INDEPENDENT_EVALUATION")
+            or expected_decision not in ("PASS","FAIL") or proof["decision"]!=expected_decision or proof["method"] not in ("SANDBOX","INDEPENDENT_EVALUATION")
             or not all(_case_teacher_hash(proof[k]) for k in ("test_digest","evidence_sha256","receipt_sha256"))
             or proof["receipt_sha256"]!=_case_teacher_digest({k:v for k,v in proof.items() if k!="receipt_sha256"})):
         fail("LEARNING_CASE_TEACHER_VERIFICATION_INVALID")

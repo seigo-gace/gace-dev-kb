@@ -226,6 +226,29 @@ class CoreTransportTests(unittest.TestCase):
                              "test_digest":rubric["rubric_digest"]},"receipt_sha256")
             connected=transport.CoreSession(root,{**callbacks,"read_case_rubric":lambda _:rubric})
             self.assertEqual(connected.call("read_case_teacher_rubric",[packet]),rubric)
+            rejected=hashed({**{k:v for k,v in dq_proof.items() if k!="receipt_sha256"},
+                             "decision":"FAIL"},"receipt_sha256")
+            feedback=hashed({"schema":"gace.dq.case-revision-feedback/v1","proof":rejected,
+                "reviewer_verdict":"REJECT","reviewer_decision":"REVISE",
+                "criteria":[{**rubric["criteria"][0],"status":"FAIL"}],
+                "data_class":"LOCAL_ONLY","paid_execution_authorized":False,
+                "training_execution_authorized":False,"external_transmission_authorized":False},"feedback_digest")
+            with patch.object(transport,"read_dq_case_feedback",return_value=feedback) as dq:
+                self.assertEqual(connected.call("read_case_teacher_feedback",[packet]),feedback)
+                dq.assert_called_once_with(packet,rubric)
+            def modify(**kw):
+                return hashed({**{k:v for k,v in feedback.items() if k!="feedback_digest"},**kw},"feedback_digest")
+            for wrong in (modify(proof=dq_proof),modify(paid_execution_authorized=True),
+                          modify(criteria=[{**feedback["criteria"][0],"requirement":"Different requirement."}]),
+                          modify(proof=hashed({**{k:v for k,v in rejected.items() if k!="receipt_sha256"},
+                                                 "candidate_digest":"0"*64},"receipt_sha256"))):
+                with patch.object(transport,"read_dq_case_feedback",return_value=wrong):
+                    with self.assertRaises(LearningAssetContractError):
+                        connected.call("read_case_teacher_feedback",[packet])
+            # FAIL may guide correction but must never register as training evidence.
+            with patch.object(transport,"read_dq_case_verification",return_value=rejected):
+                with self.assertRaisesRegex(LearningAssetContractError,"VERIFICATION_INVALID"):
+                    connected.call("register_teacher_candidate",[packet])
             with patch.object(transport,"read_dq_case_verification",return_value=dq_proof) as dq:
                 returned=connected.call("register_teacher_candidate",[packet])
                 dq.assert_called_once_with(packet,rubric)

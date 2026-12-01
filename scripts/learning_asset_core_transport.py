@@ -19,7 +19,7 @@ import types
 from learning_asset_contract import LearningAssetContractError
 
 from learning_asset_store import (create_formal_owner_readers, fail, register_teacher_candidate,
-    read_case_teacher_rubric, _validate_case_teacher_verification)
+    read_case_teacher_rubric, _validate_case_teacher_verification, _case_teacher_digest)
 
 SCHEMA = "gace.kb.owner-transport/v1"
 MAX_FRAME = 16 * 1024 * 1024
@@ -33,6 +33,7 @@ OPS = {
     "register_teacher_candidate": 1,
     "read_teacher_case_input": 3,
     "read_case_teacher_rubric": 1,
+    "read_case_teacher_feedback": 1,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
@@ -109,13 +110,15 @@ def load_authority(root, expected):
     return readers
 
 
-def read_dq_case_verification(packet,rubric,*,runner=subprocess.run):
+def _read_dq_case_result(packet,rubric,*,mode,runner=subprocess.run):
     """Read an already executed evaluation from the existing DQ runtime.
 
     The configured KB owner uses the existing authenticated private SSH
     identity. No new remote listener, credentials, arbitrary shell or paid
     inference. The fixed read mode never starts a missing evaluation.
     """
+    if mode not in ("read","read-failure"):
+        fail("LEARNING_CASE_TEACHER_VERIFICATION_MODE_INVALID")
     if os.name!="nt":
         fail("LEARNING_CASE_TEACHER_WINDOWS_OWNER_REQUIRED")
     ssh=Path(os.environ["WINDIR"])/"System32"/"OpenSSH"/"ssh.exe"
@@ -126,18 +129,52 @@ def read_dq_case_verification(packet,rubric,*,runner=subprocess.run):
     command=[str(ssh),"-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
              "-o","ConnectTimeout=8","contabo","docker","exec","-i",
              "independent-chat-20261128-debug-ai-1","node",
-             "/app/server/command-module/teaching-case-evaluation.cjs","read"]
+             "/app/server/command-module/teaching-case-evaluation.cjs",mode]
     try:
         result=runner(command,input=payload,capture_output=True,timeout=45,check=False)
-        if result.returncode!=0 or not 0<len(result.stdout)<=16384:
+        if result.returncode!=0 or not 0<len(result.stdout)<=(256*1024 if mode=="read-failure" else 16384):
             fail("LEARNING_CASE_TEACHER_VERIFICATION_NOT_AVAILABLE")
         proof=json.loads(result.stdout)
     except (OSError,ValueError,subprocess.TimeoutExpired):
         fail("LEARNING_CASE_TEACHER_VERIFICATION_NOT_AVAILABLE")
+    return proof
+
+
+def read_dq_case_verification(packet,rubric,*,runner=subprocess.run):
+    proof=_read_dq_case_result(packet,rubric,mode="read",runner=runner)
     _validate_case_teacher_verification(packet,proof)
     if proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]:
         fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
     return proof
+
+
+def _validate_dq_case_feedback(packet,rubric,value):
+    fields={"schema","proof","reviewer_verdict","reviewer_decision","criteria","data_class",
+            "paid_execution_authorized","training_execution_authorized","external_transmission_authorized","feedback_digest"}
+    if (not isinstance(value,dict) or set(value)!=fields
+            or value["schema"]!="gace.dq.case-revision-feedback/v1" or value["data_class"]!="LOCAL_ONLY"
+            or any(value[k] is not False for k in ("paid_execution_authorized","training_execution_authorized","external_transmission_authorized"))
+            or value["feedback_digest"]!=_case_teacher_digest({k:v for k,v in value.items() if k!="feedback_digest"})
+            or not all(isinstance(value[k],str) and 0<len(value[k])<=80 for k in ("reviewer_verdict","reviewer_decision"))
+            or not isinstance(value["criteria"],list) or len(value["criteria"])!=len(rubric["criteria"])):
+        fail("LEARNING_CASE_TEACHER_FEEDBACK_INVALID")
+    proof=value["proof"]
+    _validate_case_teacher_verification(packet,proof,expected_decision="FAIL")
+    if (proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]
+            or proof["method"]!=rubric["method"]):
+        fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+    for actual,expected in zip(value["criteria"],rubric["criteria"]):
+        if (not isinstance(actual,dict) or set(actual)!={"id","requirement","status"}
+                or actual["id"]!=expected["id"] or actual["requirement"]!=expected["requirement"]
+                or actual["status"] not in ("PASS","FAIL","UNKNOWN")):
+            fail("LEARNING_CASE_TEACHER_FEEDBACK_INVALID")
+    return value
+
+
+def read_dq_case_feedback(packet,rubric,*,runner=subprocess.run):
+    """Read only the immutable independent FAIL, never re-run inference."""
+    value=_read_dq_case_result(packet,rubric,mode="read-failure",runner=runner)
+    return _validate_dq_case_feedback(packet,rubric,value)
 
 
 class CoreSession:
@@ -161,6 +198,13 @@ class CoreSession:
                     return read_case_teacher_rubric(root,packet,read_rights=callbacks["read_rights"],
                                                    read_case_rubric=rubric_reader)
                 self.readers["read_case_teacher_rubric"]=read_rubric
+                def read_feedback(packet):
+                    rubric=read_rubric(packet)
+                    value=read_dq_case_feedback(packet,rubric)
+                    _validate_dq_case_feedback(packet,rubric,value)
+                    if read_rubric(packet)!=rubric:fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+                    return value
+                self.readers["read_case_teacher_feedback"]=read_feedback
                 if case_verifier is None:
                     def case_verifier(packet):
                         rubric=read_rubric(packet)
