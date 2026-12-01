@@ -713,6 +713,45 @@ def _validate_case_teacher_verification(packet,proof):
         fail("LEARNING_CASE_TEACHER_VERIFIER_NOT_INDEPENDENT")
 
 
+def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric):
+    """Independent owner rubric for the exact local teaching trajectory.
+
+    A teacher's verification_criteria is not an independent rubric. This
+    reads the installed owner's decision and current original local rights;
+    it creates neither a rubric nor a grant.
+    """
+    if not callable(read_rights) or not callable(read_case_rubric):
+        fail("LEARNING_CASE_TEACHER_RUBRIC_OWNER_NOT_CONNECTED")
+    source,model=_validate_case_teacher_packet(packet)
+    reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
+    if reviews!=[source]:fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+    rubric=_json(_dump(read_case_rubric(source["review_sha256"])).encode())
+    fields={"schema","source_review_sha256","owner_id","method","scope","criteria","rubric_digest"}
+    if (not isinstance(rubric,dict) or set(rubric)!=fields
+            or rubric["schema"]!="gace.kb.case-evaluation-rubric/v1"
+            or rubric["source_review_sha256"]!=source["review_sha256"]
+            or rubric["method"]!="INDEPENDENT_EVALUATION" or rubric["scope"]!="TEXT_ONLY"
+            or not _case_teacher_hash(rubric["rubric_digest"])
+            or rubric["rubric_digest"]!=_case_teacher_digest({k:v for k,v in rubric.items() if k!="rubric_digest"})
+            or not isinstance(rubric["criteria"],list) or not 1<=len(rubric["criteria"])<=24):
+        fail("LEARNING_CASE_TEACHER_RUBRIC_INVALID")
+    _id(rubric["owner_id"])
+    if rubric["owner_id"].casefold() in ("self","anonymous","deepseek","teacher_model","qwen35","coder",
+            "qwen/qwen3.5-4b","qwen/qwen2.5-coder-7b-instruct","deepseek/deepseek-v4.1-flash-1017"):
+        fail("LEARNING_CASE_TEACHER_VERIFIER_NOT_INDEPENDENT")
+    ids=set()
+    for criterion in rubric["criteria"]:
+        if (not isinstance(criterion,dict) or set(criterion)!={"id","requirement"}
+                or not isinstance(criterion["id"],str) or not re.fullmatch("[A-Za-z0-9_-]{1,80}",criterion["id"])
+                or criterion["id"] in ids or not isinstance(criterion["requirement"],str)
+                or not criterion["requirement"].strip() or len(criterion["requirement"].encode())>4000):
+            fail("LEARNING_CASE_TEACHER_RUBRIC_INVALID")
+        ids.add(criterion["id"])
+    if _json(_dump(read_case_rubric(source["review_sha256"])).encode())!=rubric:
+        fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+    return rubric
+
+
 def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verification):
     """Reuse the existing private owner and candidate archive for general KB cases.
 

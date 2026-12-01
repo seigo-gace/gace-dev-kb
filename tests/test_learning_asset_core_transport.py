@@ -219,11 +219,28 @@ class CoreTransportTests(unittest.TestCase):
             self_proof=hashed({**{k:v for k,v in proof.items() if k!="receipt_sha256"},"owner_id":"deepseek"},"receipt_sha256")
             with self.assertRaisesRegex(LearningAssetContractError,"VERIFIER_NOT_INDEPENDENT"):
                 transport.CoreSession(root,{**callbacks,"read_case_verification":lambda _:self_proof}).call("register_teacher_candidate",[packet])
-            first=session.call("register_teacher_candidate",[packet])
-            self.assertEqual(first["status"],"REGISTERED")
+            rubric=hashed({"schema":"gace.kb.case-evaluation-rubric/v1","source_review_sha256":source["review_sha256"],
+                           "owner_id":proof["owner_id"],"method":"INDEPENDENT_EVALUATION","scope":"TEXT_ONLY",
+                           "criteria":[{"id":"check","requirement":"Explain the redundant operation."}]},"rubric_digest")
+            dq_proof=hashed({**{k:v for k,v in proof.items() if k!="receipt_sha256"},
+                             "test_digest":rubric["rubric_digest"]},"receipt_sha256")
+            connected=transport.CoreSession(root,{**callbacks,"read_case_rubric":lambda _:rubric})
+            self.assertEqual(connected.call("read_case_teacher_rubric",[packet]),rubric)
+            with patch.object(transport,"read_dq_case_verification",return_value=dq_proof) as dq:
+                returned=connected.call("register_teacher_candidate",[packet])
+                dq.assert_called_once_with(packet,rubric)
+            self.assertEqual(returned["verification_receipt_sha256"],dq_proof["receipt_sha256"])
+            # Same candidate cannot silently change its independent proof.
+            with self.assertRaisesRegex(LearningAssetContractError,"VERSION_CONFLICT"):
+                session.call("register_teacher_candidate",[packet])
+            session=connected;proof=dq_proof
+            with patch.object(transport,"read_dq_case_verification",return_value=proof):
+                first=session.call("register_teacher_candidate",[packet])
+            self.assertEqual(first["status"],"ALREADY_REGISTERED")
             self.assertEqual(first["verification_receipt_sha256"],proof["receipt_sha256"])
             self.assertFalse(first["training_execution_authorized"])
-            again=session.call("register_teacher_candidate",[packet])
+            with patch.object(transport,"read_dq_case_verification",return_value=proof):
+                again=session.call("register_teacher_candidate",[packet])
             self.assertEqual(again["status"],"ALREADY_REGISTERED")
             self.assertEqual(first["asset_id"],again["asset_id"])
             review=get_original_review_batch(root,[first["asset_id"]])[0]

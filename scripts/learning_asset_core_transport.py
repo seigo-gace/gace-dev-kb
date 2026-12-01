@@ -18,7 +18,8 @@ import types
 
 from learning_asset_contract import LearningAssetContractError
 
-from learning_asset_store import create_formal_owner_readers, fail, register_teacher_candidate
+from learning_asset_store import (create_formal_owner_readers, fail, register_teacher_candidate,
+    read_case_teacher_rubric, _validate_case_teacher_verification)
 
 SCHEMA = "gace.kb.owner-transport/v1"
 MAX_FRAME = 16 * 1024 * 1024
@@ -31,6 +32,7 @@ OPS = {
     "read_selected_student_practice": 3,
     "register_teacher_candidate": 1,
     "read_teacher_case_input": 3,
+    "read_case_teacher_rubric": 1,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
@@ -102,7 +104,40 @@ def load_authority(root, expected):
         readers["read_replay_queue"]=pinned("read_replay_queue")
     if hasattr(module,"read_case_verification"):
         readers["read_case_verification"]=pinned("read_case_verification")
+    if hasattr(module,"read_case_rubric"):
+        readers["read_case_rubric"]=pinned("read_case_rubric")
     return readers
+
+
+def read_dq_case_verification(packet,rubric,*,runner=subprocess.run):
+    """Read an already executed evaluation from the existing DQ runtime.
+
+    The configured KB owner uses the existing authenticated private SSH
+    identity. No new remote listener, credentials, arbitrary shell or paid
+    inference. The fixed read mode never starts a missing evaluation.
+    """
+    if os.name!="nt":
+        fail("LEARNING_CASE_TEACHER_WINDOWS_OWNER_REQUIRED")
+    ssh=Path(os.environ["WINDIR"])/"System32"/"OpenSSH"/"ssh.exe"
+    if not ssh.is_file():fail("LEARNING_CORE_EXISTING_SSH_UNAVAILABLE")
+    payload=json.dumps({"packet":packet,"rubric":rubric},ensure_ascii=False,
+                       sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+    if len(payload)>MAX_FRAME:fail("LEARNING_CORE_FRAME_TOO_LARGE")
+    command=[str(ssh),"-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
+             "-o","ConnectTimeout=8","contabo","docker","exec","-i",
+             "independent-chat-20261128-debug-ai-1","node",
+             "/app/server/command-module/teaching-case-evaluation.cjs","read"]
+    try:
+        result=runner(command,input=payload,capture_output=True,timeout=45,check=False)
+        if result.returncode!=0 or not 0<len(result.stdout)<=16384:
+            fail("LEARNING_CASE_TEACHER_VERIFICATION_NOT_AVAILABLE")
+        proof=json.loads(result.stdout)
+    except (OSError,ValueError,subprocess.TimeoutExpired):
+        fail("LEARNING_CASE_TEACHER_VERIFICATION_NOT_AVAILABLE")
+    _validate_case_teacher_verification(packet,proof)
+    if proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]:
+        fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+    return proof
 
 
 class CoreSession:
@@ -117,9 +152,21 @@ class CoreSession:
                 return json.loads(json.dumps(self.receipt, allow_nan=False))
             callbacks = dict(authority)
             case_verifier=callbacks.pop("read_case_verification",None)
+            rubric_reader=callbacks.pop("read_case_rubric",None)
             callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
                                                        **callbacks)
+            if rubric_reader is not None:
+                def read_rubric(packet):
+                    return read_case_teacher_rubric(root,packet,read_rights=callbacks["read_rights"],
+                                                   read_case_rubric=rubric_reader)
+                self.readers["read_case_teacher_rubric"]=read_rubric
+                if case_verifier is None:
+                    def case_verifier(packet):
+                        rubric=read_rubric(packet)
+                        proof=read_dq_case_verification(packet,rubric)
+                        if read_rubric(packet)!=rubric:fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+                        return proof
             self.readers["register_teacher_candidate"] = lambda packet: register_teacher_candidate(
                 root,packet,read_rights=callbacks.get("read_rights"),read_case_verification=case_verifier)
 
