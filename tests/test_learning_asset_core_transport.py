@@ -93,6 +93,7 @@ class CoreTransportTests(unittest.TestCase):
         raw=json.dumps(record);packet={"schema":"gace.dq.teacher-candidate-return/v1","record_json":raw,"record_sha256":h(raw),"row":row}
         with tempfile.TemporaryDirectory() as td:
             root=pathlib.Path(td)
+            (root/"data").mkdir()
             first=register_teacher_candidate(root,packet)
             self.assertEqual(first["status"],"REGISTERED")
             self.assertFalse(first["training_execution_authorized"])
