@@ -37,6 +37,46 @@ class InitialSelectionReviewTests(unittest.TestCase):
         r["train_selection_sha256"]=family._selection_digest(r["train_candidates"])
         r["dev_selection_sha256"]=family._selection_digest(r["dev_candidates"])
         r["selection_receipt_sha256"]=family._selection_digest({k:v for k,v in r.items() if k!="selection_receipt_sha256"})
+    def test_consumed_originals_are_label_free_local_practice_not_a_replay(self):
+        import time
+        from contextlib import closing
+        from unittest.mock import patch
+        from learning_asset_contract import rights_readback_binding
+        record=self.rows["sft-a"]
+        aid=record["learning_asset_id"]
+        model="Qwen/Qwen3.5-4B"
+        version="formal-practice-fixture"
+        snapshot={"dataset_version":version,"target_model":model,"asset_ids":[aid],
+                  "stable_asset_identities":[store.stable_asset_identity(record)],"dataset_digest":"a"*64}
+        consumed={"consumption_digest":"b"*64,"binding":{"model":model}}
+        now=int(time.time())
+        grant={"schema":"gace.rights-confirmation.v1","binding":rights_readback_binding(record,purpose="local_learning",target_model=model),
+               "receipt_id":"fixture-grant","owner_id":"fixture-owner","evidence_sha256":"c"*64,
+               "issued_at":now-60,"expires_at":now+60,"revocation_state":"not_revoked","decision":"allowed"}
+        def read_rights(binding):
+            self.assertEqual(binding,grant["binding"])
+            return grant
+        args={"target_model":model,"dataset_version":version,"consumption_digest":"b"*64,"read_rights":read_rights}
+        dbpath=self.root/"data"/"learning"/"learning-assets.sqlite3"
+        before=store.sha(dbpath.read_bytes())
+        with patch.object(store,"_formal_snapshot",return_value=snapshot),patch.object(store,"read_formal_training_consumption",return_value=consumed):
+            result=store.read_consumed_student_practice(self.root,**args)
+            self.assertEqual(result["exercises"],store.get_original_review_batch(self.root,[aid]))
+            self.assertEqual(result["data_class"],"LOCAL_ONLY")
+            self.assertFalse(result["external_transmission_authorized"])
+            self.assertFalse(result["training_execution_authorized"])
+            self.assertEqual(result["practice_digest"],store.sha(store._dump({k:v for k,v in result.items() if k!="practice_digest"}).encode()))
+            for label in ("PRIVATE EVAL LABEL","HIDDEN LABEL","Hidden test prompt"):
+                self.assertNotIn(label,json.dumps(result))
+            with self.assertRaisesRegex(LearningAssetContractError,"CONSUMPTION_MISMATCH"):
+                store.read_consumed_student_practice(self.root,**{**args,"consumption_digest":"0"*64})
+            with self.assertRaisesRegex(LearningAssetContractError,"RECEIPT_DENIED"):
+                store.read_consumed_student_practice(self.root,**{**args,"read_rights":lambda _:{**grant,"decision":"denied"}})
+            with patch.object(store,"_formal_snapshot",return_value={**snapshot,"stable_asset_identities":["0"*64]}):
+                with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_CHANGED"):
+                    store.read_consumed_student_practice(self.root,**args)
+        self.assertEqual(store.sha(dbpath.read_bytes()),before)
+
     def test_actual_binding_and_no_evaluation_output(self):
         r=self.receipt();a=store.review_initial_selection(self.root,r)
         self.assertEqual(a["train_count"],2)

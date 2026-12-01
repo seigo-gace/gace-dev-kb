@@ -1100,6 +1100,61 @@ def read_next_formal_replay(root: Path, *, target_model, parent_version, parent_
         return {**request,"parent_version":parent_version,"parent_consumption_digest":parent_consumption_digest}
 
 
+def read_consumed_student_practice(root: Path, *, target_model, dataset_version, consumption_digest, read_rights):
+    """Label-free practice on already admitted KB material, not a trainer replay.
+
+    The completed consumption and existing private rights owner bind the
+    original assets. No labels, evaluation rows, new grants or writes leave
+    this read-only operation. This cannot admit a new training version.
+    """
+    import time
+    from learning_asset_contract import validate_rights_readback_shape
+    _id(dataset_version)
+    if target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or not callable(read_rights):
+        fail("LEARNING_PRACTICE_OWNER_REQUIRED")
+    receipt=read_formal_training_consumption(root,dataset_version)
+    if receipt is None or receipt["consumption_digest"]!=consumption_digest or receipt["binding"]["model"]!=target_model:
+        fail("LEARNING_PRACTICE_CONSUMPTION_MISMATCH")
+    with closing(_connect(root)) as db:
+        snapshot=_formal_snapshot(db,dataset_version)
+    ids=snapshot.get("asset_ids")
+    identities=snapshot.get("stable_asset_identities")
+    if (snapshot.get("target_model")!=target_model or not isinstance(ids,list) or not ids
+            or not isinstance(identities,list) or len(identities)!=len(ids)):
+        fail("LEARNING_PRACTICE_SNAPSHOT_BINDING")
+    checked=[]
+    def project(stored,aid):
+        record=stored["metadata"]
+        identity=stable_asset_identity(record)
+        if identity not in identities:
+            fail("LEARNING_PRACTICE_SOURCE_CHANGED")
+        review=_project_original_review(stored,aid)
+        binding=rights_readback_binding(record,purpose="local_learning",target_model=target_model)
+        decision=_json(_dump(read_rights(binding)).encode())
+        validate_rights_readback_shape(record,decision,purpose="local_learning",target_model=target_model,now=int(time.time()))
+        checked.append((record,identity,decision))
+        return review
+    reviews=_read_candidate_batch(root,ids,projector=project)
+    if sorted(x[1] for x in checked)!=sorted(identities):
+        fail("LEARNING_PRACTICE_SOURCE_CHANGED")
+    for record,_,decision in checked:
+        current=read_rights(decision["binding"])
+        if current!=decision:
+            fail("LEARNING_PRACTICE_RIGHTS_CHANGED")
+        validate_rights_readback_shape(record,current,purpose="local_learning",target_model=target_model,now=int(time.time()))
+    with closing(_connect(root)) as db:
+        if _formal_snapshot(db,dataset_version)!=snapshot:
+            fail("LEARNING_PRACTICE_SNAPSHOT_CHANGED")
+    if read_formal_training_consumption(root,dataset_version)!=receipt:
+        fail("LEARNING_PRACTICE_CONSUMPTION_MISMATCH")
+    body={"schema":"gace.kb.student-practice/v1","dataset_version":dataset_version,
+          "target_model":target_model,"consumption_digest":consumption_digest,
+          "dataset_digest":snapshot["dataset_digest"],"data_class":"LOCAL_ONLY",
+          "training_execution_authorized":False,"external_transmission_authorized":False,
+          "exercises":reviews,"rights_receipt_sha256":sha(_dump([x[2] for x in checked]).encode())}
+    return {**body,"practice_digest":sha(_dump(body).encode())}
+
+
 def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                                read_verified_row, normalize_rows, read_owner_consumption,
                                read_independent_dev, read_coverage_decision=None, read_replay_queue=None):
@@ -1224,7 +1279,9 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         return value
     readers={"prepare_formal_batch":prepare,"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
              "record_kb_consumption":record,"read_kb_consumption":read_ack,
-             "read_auto_coverage":coverage}
+             "read_auto_coverage":coverage,
+             "read_consumed_student_practice":lambda model,version,digest:read_consumed_student_practice(
+                 root,target_model=model,dataset_version=version,consumption_digest=digest,read_rights=read_rights)}
     if read_replay_queue is not None:
         if not callable(read_replay_queue):fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
         readers["read_next_formal_replay"]=lambda model,parent,digest:read_next_formal_replay(
