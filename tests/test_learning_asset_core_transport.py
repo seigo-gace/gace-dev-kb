@@ -238,7 +238,7 @@ class CoreTransportTests(unittest.TestCase):
                     "read_case_rubric":lambda _:rubric}).call("read_case_teacher_rubric",[source_lookup])
             # Source lookup must never be accepted as an independently
             # verified candidate or an instruction to register one.
-            with self.assertRaisesRegex(LearningAssetContractError,"PACKET_INVALID"):
+            with self.assertRaisesRegex(LearningAssetContractError,"RETURN_INVALID"):
                 connected.call("register_teacher_candidate",[source_lookup])
             rejected=hashed({**{k:v for k,v in dq_proof.items() if k!="receipt_sha256"},
                              "decision":"FAIL"},"receipt_sha256")
