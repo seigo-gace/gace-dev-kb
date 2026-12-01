@@ -1422,24 +1422,40 @@ def read_next_formal_replay(root: Path, *, target_model, parent_version, parent_
         return {**request,"parent_version":parent_version,"parent_consumption_digest":parent_consumption_digest}
 
 
-def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=None):
+def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=None,*,allow_partial=False):
     import time
     from learning_asset_contract import validate_rights_readback_shape
     checked=[]
+    observed=[]
     def project(stored,aid):
         record=stored["metadata"]
         identity=stable_asset_identity(record)
         if identities is not None and identity not in identities:
             fail("LEARNING_PRACTICE_SOURCE_CHANGED")
+        observed.append(identity)
         review=_project_original_review(stored,aid)
         binding=rights_readback_binding(record,purpose="local_learning",target_model=target_model)
-        decision=_json(_dump(read_rights(binding)).encode())
-        validate_rights_readback_shape(record,decision,purpose="local_learning",target_model=target_model,now=int(time.time()))
+        try:
+            decision=_json(_dump(read_rights(binding)).encode())
+            validate_rights_readback_shape(record,decision,purpose="local_learning",target_model=target_model,now=int(time.time()))
+        except KeyError as exc:
+            if allow_partial and exc.args==(aid,):return None
+            raise
+        except LearningAssetContractError as exc:
+            # Only an unavailable or denied individual permission may be
+            # excluded. A malformed/binding-mismatched receipt, broken owner,
+            # integrity or identity failure still fails the entire read.
+            if allow_partial and str(exc) in ("LEARNING_RIGHTS_RECEIPT_DENIED",
+                                             "LEARNING_RIGHTS_RECEIPT_EXPIRED_OR_INVALID"):
+                return None
+            raise
         checked.append((record,identity,decision))
         return review
     reviews=_read_candidate_batch(root,ids,projector=project)
-    if len({x[1] for x in checked})!=len(checked) or (identities is not None and sorted(x[1] for x in checked)!=sorted(identities)):
+    if len(set(observed))!=len(observed) or (identities is not None and sorted(observed)!=sorted(identities)):
         fail("LEARNING_PRACTICE_SOURCE_CHANGED")
+    reviews=[review for review in reviews if review is not None]
+    if not reviews:fail("LEARNING_PRACTICE_NO_AUTHORIZED_CASES")
     for record,_,decision in checked:
         current=read_rights(decision["binding"])
         if current!=decision:
@@ -1448,7 +1464,7 @@ def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=Non
     return reviews,sha(_dump([x[2] for x in checked]).encode())
 
 
-def read_consumed_student_practice(root: Path, *, target_model, dataset_version, consumption_digest, read_rights):
+def read_consumed_student_practice(root: Path, *, target_model, dataset_version, consumption_digest, read_rights, allow_partial=False):
     """Label-free practice on already admitted KB material, not a trainer replay.
 
     The completed consumption and existing private rights owner bind the
@@ -1470,7 +1486,7 @@ def read_consumed_student_practice(root: Path, *, target_model, dataset_version,
     if (snapshot.get("target_model")!=target_model or not isinstance(ids,list) or not ids
             or not isinstance(identities,list) or len(identities)!=len(ids)):
         fail("LEARNING_PRACTICE_SNAPSHOT_BINDING")
-    reviews,rights_digest=_read_rights_bound_practice(root,ids,target_model,read_rights,identities)
+    reviews,rights_digest=_read_rights_bound_practice(root,ids,target_model,read_rights,identities,allow_partial=allow_partial)
     with closing(_connect(root)) as db:
         if _formal_snapshot(db,dataset_version)!=snapshot:
             fail("LEARNING_PRACTICE_SNAPSHOT_CHANGED")
@@ -1485,7 +1501,7 @@ def read_consumed_student_practice(root: Path, *, target_model, dataset_version,
 
 
 def read_selected_student_practice(root: Path, *, target_model, dataset_version, dev_holdout_digest,
-                                   read_selection, read_rights):
+                                   read_selection, read_rights, allow_partial=False):
     """Teacher-free local practice before a selected version is consumed.
 
     Only the existing owner's selection and current rights can supply original
@@ -1526,7 +1542,7 @@ def read_selected_student_practice(root: Path, *, target_model, dataset_version,
             fail("LEARNING_PRACTICE_SELECTION_MISMATCH")
         return [aid for aid in ids if aid not in old["asset_ids"]]
     selected_ids=new_ids()
-    reviews,rights_digest=_read_rights_bound_practice(root,selected_ids,target_model,read_rights)
+    reviews,rights_digest=_read_rights_bound_practice(root,selected_ids,target_model,read_rights,allow_partial=allow_partial)
     if _json(_dump(read_selection(request)).encode())!=selection or new_ids()!=selected_ids:
         fail("LEARNING_PRACTICE_SELECTION_CHANGED")
     body={"schema":"gace.kb.student-practice/v2","scope":"PRE_TRAINING_SELECTED","dataset_version":dataset_version,
@@ -1710,10 +1726,10 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
              "read_teacher_case_input":lambda model,asset,review:read_teacher_case_input(
                  root,target_model=model,asset_id=asset,review_sha256=review,read_rights=read_rights),
              "read_consumed_student_practice":lambda model,version,digest:read_consumed_student_practice(
-                 root,target_model=model,dataset_version=version,consumption_digest=digest,read_rights=read_rights),
+                 root,target_model=model,dataset_version=version,consumption_digest=digest,read_rights=read_rights,allow_partial=teacher_only),
              "read_selected_student_practice":lambda model,version,digest:read_selected_student_practice(
                  root,target_model=model,dataset_version=version,dev_holdout_digest=digest,
-                 read_selection=read_selection,read_rights=read_rights)}
+                 read_selection=read_selection,read_rights=read_rights,allow_partial=teacher_only)}
     if read_replay_queue is not None:
         if not callable(read_replay_queue):fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
         readers["read_next_formal_replay"]=lambda model,parent,digest:read_next_formal_replay(

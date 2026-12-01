@@ -211,6 +211,39 @@ class CandidateBatchTests(unittest.TestCase):
                 reader(lambda _:value)(need)
 
 
+    def test_teacher_practice_excludes_only_individually_unavailable_rights(self):
+        model="Qwen/Qwen3.5-4B"; version="selected-v1"
+        selection={"dataset_version":version,"target_model":model,"asset_ids":self.ids,
+                   "evaluation_snapshot_sha256":"a"*64,"policy_revision":"current"}
+        def rights(binding):
+            return {"schema":"gace.rights-confirmation.v1","binding":binding,
+                    "receipt_id":"fixture","owner_id":"fixture-owner","evidence_sha256":"c"*64,
+                    "issued_at":10,"expires_at":20,"revocation_state":"not_revoked","decision":"allowed"}
+        def read_case(reader,partial=True):
+            return store.read_selected_student_practice(self.root,target_model=model,dataset_version=version,
+                dev_holdout_digest="b"*64,read_selection=lambda _:selection,read_rights=reader,allow_partial=partial)
+        def selective(binding):
+            result=rights(binding)
+            if binding["asset_id"]==self.ids[1]:result["decision"]="denied"
+            return result
+        before=(self.root/"data"/"learning"/"learning-assets.sqlite3").read_bytes()
+        with patch("time.time",return_value=15),patch.object(store,"_project_original_review",
+                side_effect=lambda row,aid:{"asset_id":aid,"review_input":{"instruction":"fixture"}}):
+            self.assertEqual([e["asset_id"] for e in read_case(selective)["exercises"]],[self.ids[0]])
+            with self.assertRaisesRegex(LearningAssetContractError,"RECEIPT_DENIED"):
+                read_case(selective,False)
+            def absent(binding):
+                if binding["asset_id"]==self.ids[1]:raise KeyError(binding["asset_id"])
+                return rights(binding)
+            self.assertEqual([e["asset_id"] for e in read_case(absent)["exercises"]],[self.ids[0]])
+            with self.assertRaisesRegex(LearningAssetContractError,"NO_AUTHORIZED_CASES"):
+                read_case(lambda b:{**rights(b),"decision":"denied"})
+            with self.assertRaisesRegex(LearningAssetContractError,"BINDING_MISMATCH"):
+                read_case(lambda b:{**rights(b),"binding":{}})
+            with self.assertRaises(KeyError):
+                read_case(lambda b:(_ for _ in ()).throw(KeyError("owner-error")))
+        self.assertEqual((self.root/"data"/"learning"/"learning-assets.sqlite3").read_bytes(),before)
+
     def test_selected_practice_reads_only_owner_selected_originals_before_consumption(self):
         model="Qwen/Qwen3.5-4B"; version="selected-v1"
         selection={"dataset_version":version,"target_model":model,"asset_ids":self.ids,
