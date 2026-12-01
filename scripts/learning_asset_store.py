@@ -735,9 +735,23 @@ def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric):
     """
     if not callable(read_rights) or not callable(read_case_rubric):
         fail("LEARNING_CASE_TEACHER_RUBRIC_OWNER_NOT_CONNECTED")
-    source,model=_validate_case_teacher_packet(packet)
-    reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
-    if reviews!=[source]:fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+    if isinstance(packet,dict) and packet.get("schema")=="gace.kb.case-rubric-source/v1":
+        # Before any paid effect, the same owner may read the existing
+        # independent rubric by exact source identity and current local right.
+        # This lookup issues no grant, teacher request or verification receipt.
+        if (set(packet)!={"schema","asset_id","target_model","source_review_sha256"}
+                or not _case_teacher_hash(packet["source_review_sha256"])
+                or packet["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")):
+            fail("LEARNING_CASE_TEACHER_RUBRIC_SOURCE_INVALID")
+        _id(packet["asset_id"])
+        reviews,_=_read_rights_bound_practice(root,[packet["asset_id"]],packet["target_model"],read_rights)
+        if len(reviews)!=1 or reviews[0]["review_sha256"]!=packet["source_review_sha256"]:
+            fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+        source=reviews[0]
+    else:
+        source,model=_validate_case_teacher_packet(packet)
+        reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
+        if reviews!=[source]:fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
     rubric=_json(_dump(read_case_rubric(source["review_sha256"])).encode())
     fields={"schema","source_review_sha256","owner_id","method","scope","criteria","rubric_digest"}
     if (not isinstance(rubric,dict) or set(rubric)!=fields

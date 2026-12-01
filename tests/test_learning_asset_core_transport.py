@@ -226,6 +226,20 @@ class CoreTransportTests(unittest.TestCase):
                              "test_digest":rubric["rubric_digest"]},"receipt_sha256")
             connected=transport.CoreSession(root,{**callbacks,"read_case_rubric":lambda _:rubric})
             self.assertEqual(connected.call("read_case_teacher_rubric",[packet]),rubric)
+            source_lookup={"schema":"gace.kb.case-rubric-source/v1","asset_id":source["asset_id"],
+                           "target_model":model,"source_review_sha256":source["review_sha256"]}
+            self.assertEqual(connected.call("read_case_teacher_rubric",[source_lookup]),rubric)
+            for invalid in ({**source_lookup,"source_review_sha256":"0"*64},
+                            {**source_lookup,"training_execution_authorized":True}):
+                with self.assertRaises(LearningAssetContractError):
+                    connected.call("read_case_teacher_rubric",[invalid])
+            with self.assertRaisesRegex(LearningAssetContractError,"RIGHTS"):
+                transport.CoreSession(root,{**callbacks,"read_rights":lambda b:{**rights(b),"decision":"denied"},
+                    "read_case_rubric":lambda _:rubric}).call("read_case_teacher_rubric",[source_lookup])
+            # Source lookup must never be accepted as an independently
+            # verified candidate or an instruction to register one.
+            with self.assertRaisesRegex(LearningAssetContractError,"PACKET_INVALID"):
+                connected.call("register_teacher_candidate",[source_lookup])
             rejected=hashed({**{k:v for k,v in dq_proof.items() if k!="receipt_sha256"},
                              "decision":"FAIL"},"receipt_sha256")
             feedback=hashed({"schema":"gace.dq.case-revision-feedback/v1","proof":rejected,
