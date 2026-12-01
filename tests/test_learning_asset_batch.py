@@ -211,5 +211,39 @@ class CandidateBatchTests(unittest.TestCase):
                 reader(lambda _:value)(need)
 
 
+    def test_selected_practice_reads_only_owner_selected_originals_before_consumption(self):
+        model="Qwen/Qwen3.5-4B"; version="selected-v1"
+        selection={"dataset_version":version,"target_model":model,"asset_ids":self.ids,
+                   "evaluation_snapshot_sha256":"a"*64,"policy_revision":"current"}
+        req={"dataset_version":version,"target_model":model,"dev_holdout_digest":"b"*64}
+        before=(self.root/"data"/"learning"/"learning-assets.sqlite3").read_bytes()
+        def read_selection(value):
+            self.assertEqual(value,req)
+            return selection
+        def rights(binding):
+            return {"schema":"gace.rights-confirmation.v1","binding":binding,
+                    "receipt_id":"fixture","owner_id":"fixture-owner","evidence_sha256":"c"*64,
+                    "issued_at":10,"expires_at":20,"revocation_state":"not_revoked","decision":"allowed"}
+        readers=store.create_formal_owner_readers(self.root,read_selection=read_selection,read_rights=rights,
+            read_verified_row=lambda *_:self.fail("trainer must not run"),normalize_rows=lambda *_:self.fail("normalizer must not run"),
+            read_owner_consumption=lambda *_:self.fail("consumption must not run"),read_independent_dev=lambda *_:self.fail("DEV must not be read"))
+        # Existing legacy fixture is not an owner original; preserve the real projector's refusal.
+        with patch("time.time",return_value=15):
+            with self.assertRaisesRegex(LearningAssetContractError,"ORIGINAL_REVIEW_METADATA_INVALID"):
+                readers["read_selected_student_practice"](model,version,"b"*64)
+            with patch.object(store,"_project_original_review",side_effect=lambda row,aid:{"asset_id":aid,"review_input":{"instruction":"fixture"}}):
+                result=readers["read_selected_student_practice"](model,version,"b"*64)
+                self.assertEqual(result["scope"],"PRE_TRAINING_SELECTED")
+                self.assertEqual([e["asset_id"] for e in result["exercises"]],self.ids)
+                self.assertFalse(result["training_execution_authorized"])
+                self.assertFalse(result["external_transmission_authorized"])
+                self.assertNotIn("consumption_digest",result)
+                self.assertEqual(result["practice_digest"],store.sha(store._dump({k:v for k,v in result.items() if k!="practice_digest"}).encode()))
+            with patch.object(store,"read_formal_training_consumption",return_value={}):
+                with self.assertRaisesRegex(LearningAssetContractError,"ALREADY_CONSUMED"):
+                    readers["read_selected_student_practice"](model,version,"b"*64)
+        self.assertEqual((self.root/"data"/"learning"/"learning-assets.sqlite3").read_bytes(),before)
+
+
 if __name__=="__main__":
     unittest.main()

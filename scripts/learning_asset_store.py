@@ -1100,6 +1100,32 @@ def read_next_formal_replay(root: Path, *, target_model, parent_version, parent_
         return {**request,"parent_version":parent_version,"parent_consumption_digest":parent_consumption_digest}
 
 
+def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=None):
+    import time
+    from learning_asset_contract import validate_rights_readback_shape
+    checked=[]
+    def project(stored,aid):
+        record=stored["metadata"]
+        identity=stable_asset_identity(record)
+        if identities is not None and identity not in identities:
+            fail("LEARNING_PRACTICE_SOURCE_CHANGED")
+        review=_project_original_review(stored,aid)
+        binding=rights_readback_binding(record,purpose="local_learning",target_model=target_model)
+        decision=_json(_dump(read_rights(binding)).encode())
+        validate_rights_readback_shape(record,decision,purpose="local_learning",target_model=target_model,now=int(time.time()))
+        checked.append((record,identity,decision))
+        return review
+    reviews=_read_candidate_batch(root,ids,projector=project)
+    if len({x[1] for x in checked})!=len(checked) or (identities is not None and sorted(x[1] for x in checked)!=sorted(identities)):
+        fail("LEARNING_PRACTICE_SOURCE_CHANGED")
+    for record,_,decision in checked:
+        current=read_rights(decision["binding"])
+        if current!=decision:
+            fail("LEARNING_PRACTICE_RIGHTS_CHANGED")
+        validate_rights_readback_shape(record,current,purpose="local_learning",target_model=target_model,now=int(time.time()))
+    return reviews,sha(_dump([x[2] for x in checked]).encode())
+
+
 def read_consumed_student_practice(root: Path, *, target_model, dataset_version, consumption_digest, read_rights):
     """Label-free practice on already admitted KB material, not a trainer replay.
 
@@ -1122,26 +1148,7 @@ def read_consumed_student_practice(root: Path, *, target_model, dataset_version,
     if (snapshot.get("target_model")!=target_model or not isinstance(ids,list) or not ids
             or not isinstance(identities,list) or len(identities)!=len(ids)):
         fail("LEARNING_PRACTICE_SNAPSHOT_BINDING")
-    checked=[]
-    def project(stored,aid):
-        record=stored["metadata"]
-        identity=stable_asset_identity(record)
-        if identity not in identities:
-            fail("LEARNING_PRACTICE_SOURCE_CHANGED")
-        review=_project_original_review(stored,aid)
-        binding=rights_readback_binding(record,purpose="local_learning",target_model=target_model)
-        decision=_json(_dump(read_rights(binding)).encode())
-        validate_rights_readback_shape(record,decision,purpose="local_learning",target_model=target_model,now=int(time.time()))
-        checked.append((record,identity,decision))
-        return review
-    reviews=_read_candidate_batch(root,ids,projector=project)
-    if sorted(x[1] for x in checked)!=sorted(identities):
-        fail("LEARNING_PRACTICE_SOURCE_CHANGED")
-    for record,_,decision in checked:
-        current=read_rights(decision["binding"])
-        if current!=decision:
-            fail("LEARNING_PRACTICE_RIGHTS_CHANGED")
-        validate_rights_readback_shape(record,current,purpose="local_learning",target_model=target_model,now=int(time.time()))
+    reviews,rights_digest=_read_rights_bound_practice(root,ids,target_model,read_rights,identities)
     with closing(_connect(root)) as db:
         if _formal_snapshot(db,dataset_version)!=snapshot:
             fail("LEARNING_PRACTICE_SNAPSHOT_CHANGED")
@@ -1151,7 +1158,59 @@ def read_consumed_student_practice(root: Path, *, target_model, dataset_version,
           "target_model":target_model,"consumption_digest":consumption_digest,
           "dataset_digest":snapshot["dataset_digest"],"data_class":"LOCAL_ONLY",
           "training_execution_authorized":False,"external_transmission_authorized":False,
-          "exercises":reviews,"rights_receipt_sha256":sha(_dump([x[2] for x in checked]).encode())}
+          "exercises":reviews,"rights_receipt_sha256":rights_digest}
+    return {**body,"practice_digest":sha(_dump(body).encode())}
+
+
+def read_selected_student_practice(root: Path, *, target_model, dataset_version, dev_holdout_digest,
+                                   read_selection, read_rights):
+    """Teacher-free local practice before a selected version is consumed.
+
+    Only the existing owner's selection and current rights can supply original
+    label-free inputs. Never creates a snapshot, trains, or grants transmission.
+    """
+    _id(dataset_version)
+    if (target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")
+            or not isinstance(dev_holdout_digest,str) or not re.fullmatch(r"[a-f0-9]{64}",dev_holdout_digest)
+            or not callable(read_selection) or not callable(read_rights)):
+        fail("LEARNING_PRACTICE_OWNER_REQUIRED")
+    request={"dataset_version":dataset_version,"target_model":target_model,"dev_holdout_digest":dev_holdout_digest}
+    selection=_json(_dump(read_selection(request)).encode())
+    fields={"dataset_version","target_model","asset_ids","evaluation_snapshot_sha256","policy_revision"}
+    if (not isinstance(selection,dict) or set(selection) not in (fields,fields|{"full_replay"})
+            or selection["dataset_version"]!=dataset_version or selection["target_model"]!=target_model
+            or not isinstance(selection["asset_ids"],list) or not selection["asset_ids"]
+            or not isinstance(selection["evaluation_snapshot_sha256"],str)
+            or not re.fullmatch(r"[a-f0-9]{64}",selection["evaluation_snapshot_sha256"])):
+        fail("LEARNING_PRACTICE_SELECTION_MISMATCH")
+    _id(selection["policy_revision"])
+    ids=[_id(aid) for aid in selection["asset_ids"]]
+    if len(ids)!=len(set(ids)):fail("LEARNING_STORE_BATCH_DUPLICATE_ID")
+    def new_ids():
+        if read_formal_training_consumption(root,dataset_version) is not None:
+            fail("LEARNING_PRACTICE_ALREADY_CONSUMED")
+        parent=selection.get("full_replay")
+        if parent is None:return ids
+        if (not isinstance(parent,dict) or set(parent)!={"dataset_version","consumption_digest"}
+                or parent["dataset_version"]==dataset_version):
+            fail("LEARNING_PRACTICE_SELECTION_MISMATCH")
+        receipt=read_formal_training_consumption(root,parent["dataset_version"])
+        if (receipt is None or receipt["consumption_digest"]!=parent["consumption_digest"]
+                or receipt["binding"]["model"]!=target_model):
+            fail("LEARNING_PRACTICE_CONSUMPTION_MISMATCH")
+        with closing(_connect(root)) as db:
+            old=_formal_snapshot(db,parent["dataset_version"])
+        if old["target_model"]!=target_model or not set(old["asset_ids"])<set(ids):
+            fail("LEARNING_PRACTICE_SELECTION_MISMATCH")
+        return [aid for aid in ids if aid not in old["asset_ids"]]
+    selected_ids=new_ids()
+    reviews,rights_digest=_read_rights_bound_practice(root,selected_ids,target_model,read_rights)
+    if _json(_dump(read_selection(request)).encode())!=selection or new_ids()!=selected_ids:
+        fail("LEARNING_PRACTICE_SELECTION_CHANGED")
+    body={"schema":"gace.kb.student-practice/v2","scope":"PRE_TRAINING_SELECTED","dataset_version":dataset_version,
+          "target_model":target_model,"selection_digest":sha(_dump({"request":request,"selection":selection}).encode()),
+          "data_class":"LOCAL_ONLY","training_execution_authorized":False,"external_transmission_authorized":False,
+          "exercises":reviews,"rights_receipt_sha256":rights_digest}
     return {**body,"practice_digest":sha(_dump(body).encode())}
 
 
@@ -1281,7 +1340,10 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
              "record_kb_consumption":record,"read_kb_consumption":read_ack,
              "read_auto_coverage":coverage,
              "read_consumed_student_practice":lambda model,version,digest:read_consumed_student_practice(
-                 root,target_model=model,dataset_version=version,consumption_digest=digest,read_rights=read_rights)}
+                 root,target_model=model,dataset_version=version,consumption_digest=digest,read_rights=read_rights),
+             "read_selected_student_practice":lambda model,version,digest:read_selected_student_practice(
+                 root,target_model=model,dataset_version=version,dev_holdout_digest=digest,
+                 read_selection=read_selection,read_rights=read_rights)}
     if read_replay_queue is not None:
         if not callable(read_replay_queue):fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
         readers["read_next_formal_replay"]=lambda model,parent,digest:read_next_formal_replay(

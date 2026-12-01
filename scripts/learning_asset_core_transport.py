@@ -28,6 +28,7 @@ OPS = {
     "read_kb_consumption": 1, "record_kb_consumption": 2, "read_auto_coverage": 1,
     "read_next_formal_replay": 3,
     "read_consumed_student_practice": 3,
+    "read_selected_student_practice": 3,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
              "read_independent_dev", "read_coverage_decision")
