@@ -81,7 +81,8 @@ class CandidateBatchTests(unittest.TestCase):
         version="formal-test-v1"
         model="Qwen/Qwen3.5-4B"
         snapshot={"dataset_version":version,"target_model":model,"dataset_digest":"a"*64,
-                  "rights_receipt_sha256":"b"*64,"asset_ids":[self.ids[0]],"logical_batch_digest":"1"*64}
+                  "rights_receipt_sha256":"b"*64,"asset_ids":[self.ids[0]],"logical_batch_digest":"1"*64,
+                  "dev_holdout_digest":"1"*64}
         raw=store._dump(snapshot)
         with closing(store._connect(self.root,create=True)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY,snapshot_sha TEXT NOT NULL,metadata TEXT NOT NULL)")
@@ -110,14 +111,6 @@ class CandidateBatchTests(unittest.TestCase):
             record(changed)
         # The existing owner queue automatically resolves the successor
         # using the actual committed consumption record, not caller rows.
-        # This legacy fixture omits a DEV binding; a real next selection must
-        # reject it. Install a fully bound test snapshot, then exercise retry.
-        with closing(store._connect(self.root)) as db:
-            updated={**snapshot,"dev_holdout_digest":"1"*64}
-            raw=store._dump(updated)
-            db.execute("UPDATE formal_training_snapshots SET snapshot_sha=?,metadata=? WHERE version=?",
-                       (store.sha(raw.encode()),raw,version))
-            db.commit()
         queue=[{"dataset_version":version,"dev_holdout_digest":"1"*64},
                {"dataset_version":"next-v2","dev_holdout_digest":"1"*64}]
         selection={"dataset_version":"next-v2","target_model":model,"asset_ids":self.ids,
@@ -134,17 +127,11 @@ class CandidateBatchTests(unittest.TestCase):
         with self.assertRaisesRegex(LearningAssetContractError,"REPLAY_BINDING"):
             store.read_next_formal_replay(self.root,**{**args,"read_selection":lambda _:{**selection,"asset_ids":[self.ids[0]]}})
         self.assertIsNone(store.read_next_formal_replay(self.root,**{**args,"read_queue":lambda _:queue[:1]}))
-        # Restore the legacy fixture for the pre-existing regression below.
-        with closing(store._connect(self.root)) as db:
-            raw=store._dump(snapshot)
-            db.execute("UPDATE formal_training_snapshots SET snapshot_sha=?,metadata=? WHERE version=?",
-                       (store.sha(raw.encode()),raw,version))
-            db.commit()
         # Explicit full replay must be a new strict superset, bound to an
         # actual consumed parent. Neither renamed duplicates nor invented
         # consumption digests authorize replay.
         with closing(store._connect(self.root)) as db:
-            nxt={"dataset_version":"next-v2","target_model":model,"asset_ids":self.ids,
+            nxt={"dataset_version":"next-v2","target_model":model,"asset_ids":self.ids,"dev_holdout_digest":"1"*64,
                  "logical_batch_digest":"2"*64,
                  "full_replay":{"dataset_version":version,"consumption_digest":read(version,"a"*64)["consumption_digest"]}}
             store._assert_batch_not_previously_consumed(db,nxt)
