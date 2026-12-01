@@ -841,6 +841,52 @@ def project_case_teacher_messages(packet,proof,record_kind,system):
     return messages,[len(messages)-1]
 
 
+def project_case_teacher_formal_row(stored,context,model_format):
+    """Build the existing v2 row from a registered, independently passed case.
+
+    The pinned owner supplies only model-specific formatting and purpose.
+    This deterministic transformation is not an independent verdict or a
+    rights grant; the existing formal owner receipt must bind its exact hash.
+    """
+    raw=stored["local_review_only"].get("teacher_output")
+    if not isinstance(raw,dict) or set(raw)!={"packet_json","verification_json"}:
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+    packet=_json(raw["packet_json"].encode())
+    proof=_json(raw["verification_json"].encode())
+    source,model=_validate_case_teacher_packet(packet)
+    _validate_case_teacher_verification(packet,proof)
+    record=stored["metadata"]
+    review=_project_original_review(stored,record["learning_asset_id"])
+    if (context.get("source_binding")!=rights_readback_binding(record,purpose="local_learning",target_model=model)
+            or context.get("review_sha256")!=review["review_sha256"]
+            or review["review_input"]!=source["review_input"] or review["kind"]!=source["kind"]):
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
+    required={"record_kind","system","purpose","base_revision","tokenizer_sha256","template_sha256"}
+    if not isinstance(model_format,dict) or set(model_format)!=required:
+        fail("LEARNING_CASE_TEACHER_MODEL_FORMAT_INVALID")
+    if (not isinstance(model_format["base_revision"],str)
+            or not re.fullmatch("[a-f0-9]{40}",model_format["base_revision"])
+            or not all(_case_teacher_hash(model_format[k]) for k in ("tokenizer_sha256","template_sha256"))
+            or model_format["purpose"] not in (tuple("G"+str(i) for i in range(1,8)) if model=="Qwen/Qwen3.5-4B"
+                  else tuple("C"+str(i) for i in range(1,7)))+("cooperation",)):
+        fail("LEARNING_CASE_TEACHER_MODEL_FORMAT_INVALID")
+    messages,targets=project_case_teacher_messages(packet,proof,model_format["record_kind"],model_format["system"])
+    row={"schema":"debugai.teacher-training-candidate/v2","source_asset_id":record["learning_asset_id"],
+         "source_sha256":record["source_sha256"],"case_id":record["case_id"],
+         "scenario_group":record["example_group_id"],"dataset_version":context["dataset_version"],
+         "dataset_split":record["provenance"]["kind"],"student_model":model,
+         "teacher_model":"deepseek/deepseek-v4.1-flash-1017","provenance":"case_teacher_verified",
+         "rights_decision_ref":context["rights_decision_ref"],"verifier_digest":proof["evidence_sha256"],
+         "attempt_digest":packet["revision"]["result_digest"],"candidate_digest":packet["candidate_digest"],
+         "test_digest":proof["test_digest"],"evidence_digest":proof["evidence_sha256"],
+         **{k:v for k,v in model_format.items() if k!="system"},
+         "messages":messages,"assistant_targets":targets,
+         "prompt_digest":sha(_dump([m for i,m in enumerate(messages) if i not in targets]).encode()),
+         "output_digest":sha(_dump([messages[i] for i in targets]).encode())}
+    row["example_digest"]=sha(_dump(row).encode())
+    return row
+
+
 def _bind_case_teacher_formal_row(stored,row):
     """A formal row for a derived case must train the exact verified revision."""
     raw=stored["local_review_only"].get("teacher_output")
@@ -1806,9 +1852,13 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
                      "evaluation_snapshot_sha256":evaluation_snapshot_sha256,
                      "rights_decision_ref":decision["receipt_id"]}
             result=read_verified_row(context,review)
-            if not isinstance(result,dict) or set(result)!={"row","receipt"}:
+            if not isinstance(result,dict) or set(result) not in ({"row","receipt"},{"model_format","receipt"}):
                 fail("LEARNING_FORMAL_VERIFICATION_NOT_CONNECTED")
-            row=result["row"];proof=result["receipt"]
+            # Existing owner may use the deterministic projection instead of
+            # copying the answer and its evidence into a second manual row.
+            row=(result["row"] if "row" in result else
+                 project_case_teacher_formal_row(stored,context,result["model_format"]))
+            proof=result["receipt"]
             if not isinstance(row,dict) or not isinstance(proof,dict):
                 fail("LEARNING_FORMAL_VERIFICATION_INVALID")
             required={"schema","binding","owner_id","family_id","example_digest","evidence_sha256","decision","receipt_sha256"}

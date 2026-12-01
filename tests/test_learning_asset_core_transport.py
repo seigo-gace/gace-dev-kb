@@ -298,6 +298,37 @@ class CoreTransportTests(unittest.TestCase):
                              {"role":"user","content":_dump(source["review_input"])},
                              {"role":"assistant","content":revision["answer"]}],"assistant_targets":[2]}
             _bind_case_teacher_formal_row(stored,row)
+            from learning_asset_store import project_case_teacher_formal_row, read_authorized_verified_batch
+            from learning_asset_contract import rights_readback_binding
+            metadata=stored["metadata"]
+            binding=rights_readback_binding(metadata,purpose="local_learning",target_model=model)
+            context={"source_binding":binding,"review_sha256":review["review_sha256"],
+                     "dataset_version":"teacher-fixture-v1","policy_revision":"fixture-policy",
+                     "evaluation_snapshot_sha256":"a"*64,"rights_decision_ref":"fixture-local-right"}
+            fmt={"record_kind":"NATURAL_DIALOGUE","system":"Solve the problem","purpose":"G1",
+                 "base_revision":"a"*40,"tokenizer_sha256":"b"*64,"template_sha256":"c"*64}
+            projected=project_case_teacher_formal_row(stored,context,fmt)
+            self.assertEqual(projected["messages"],row["messages"])
+            self.assertEqual(projected["assistant_targets"],[2])
+            self.assertEqual(projected["example_digest"],digest({k:v for k,v in projected.items() if k!="example_digest"}))
+            _bind_case_teacher_formal_row(stored,projected)
+            formal_proof=hashed({"schema":"gace.kb.independent-training-readback.v1","binding":context,
+                 "owner_id":proof["owner_id"],"family_id":"teacher-fixture-family","example_digest":projected["example_digest"],
+                 "evidence_sha256":proof["evidence_sha256"],"decision":"PASS"},"receipt_sha256")
+            def normalize(rows,target):
+                self.assertEqual(rows,[projected]);self.assertEqual(target,model)
+                return [[projected["case_id"],projected["example_digest"],projected["messages"],{"targets":[2]}]]
+            def formal(result):
+                return read_authorized_verified_batch(root,dataset_version=context["dataset_version"],
+                    asset_ids=[first["asset_id"]],target_model=model,
+                    evaluation_snapshot_sha256=context["evaluation_snapshot_sha256"],policy_revision=context["policy_revision"],
+                    read_rights=rights,read_verified_row=lambda c,r:result,normalize_rows=normalize,teacher_only=True)
+            with self.assertRaisesRegex(LearningAssetContractError,"TRAINER_BINDING_MISMATCH"):
+                formal({"model_format":{**fmt,"system":"Changed task format"},"receipt":formal_proof})
+            with self.assertRaisesRegex(LearningAssetContractError,"VERIFICATION_INVALID"):
+                formal({"model_format":fmt,"receipt":{**formal_proof,"decision":"FAIL"}})
+            self.assertEqual(formal({"model_format":fmt,"receipt":formal_proof})["rows"],[projected])
+            self.assertEqual(formal({"row":projected,"receipt":formal_proof})["rows"],[projected])
             with self.assertRaisesRegex(LearningAssetContractError,"FORMAL_BINDING"):
                 _bind_case_teacher_formal_row(stored,{**row,"record_kind":"MULTI_TURN","messages":[*row["messages"][:2],{"role":"assistant","content":"Unverified answer"},{"role":"user","content":"Unrelated guidance"},row["messages"][-1]],"assistant_targets":[4]})
             # A later verified round keeps the original task and initial
