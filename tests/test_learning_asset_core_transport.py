@@ -277,6 +277,28 @@ class CoreTransportTests(unittest.TestCase):
                              {"role":"user","content":_dump(source["review_input"])},
                              {"role":"assistant","content":revision["answer"]}],"assistant_targets":[2]}
             _bind_case_teacher_formal_row(stored,row)
+            # A later verified round keeps the original task and initial
+            # answer, but has its own settled effect and immutable identity.
+            lineage={"parent_effect_id":rev["case_teacher_effect_id"],"parent_receipt_digest":rev["teacher_receipt_digest"],
+                     "parent_candidate_digest":packet["candidate_digest"],"parent_revision_result_digest":revision["result_digest"],
+                     "feedback_digest":feedback["feedback_digest"]}
+            rev2={**rev,"recoach":lineage,"case_teacher_effect_id":"case-teacher-"+digest(["case-guidance-v2",initial["result_digest"],lineage]),
+                  "teacher_receipt_digest":"1"*64}
+            revision2=hashed({**{k:v for k,v in revision.items() if k!="result_digest"},"binding":rev2,
+                             "answer":"Verified second-round answer"},"result_digest")
+            packet2=hashed({**{k:v for k,v in packet.items() if k!="candidate_digest"},"revision":revision2},"candidate_digest")
+            proof2=hashed({**{k:v for k,v in proof.items() if k!="receipt_sha256"},
+                         "candidate_digest":packet2["candidate_digest"],"revision_result_digest":revision2["result_digest"]},"receipt_sha256")
+            self.assertEqual(connected.call("read_case_teacher_rubric",[packet2]),rubric)
+            with patch.object(transport,"read_dq_case_verification",return_value=proof2):
+                returned2=connected.call("register_teacher_candidate",[packet2])
+            self.assertNotEqual(returned2["asset_id"],first["asset_id"])
+            self.assertFalse(returned2["training_execution_authorized"])
+            wrong2=hashed({**{k:v for k,v in revision2.items() if k!="result_digest"},
+                           "binding":{**rev2,"recoach":{**lineage,"feedback_digest":"0"*64}}},"result_digest")
+            with self.assertRaisesRegex(LearningAssetContractError,"TRAJECTORY_BINDING"):
+                connected.call("read_case_teacher_rubric",[hashed({**{k:v for k,v in packet2.items() if k!="candidate_digest"},
+                                                                 "revision":wrong2},"candidate_digest")])
             with self.assertRaisesRegex(LearningAssetContractError,"FORMAL_BINDING"):
                 _bind_case_teacher_formal_row(stored,{**row,"teacher_model":None})
             with self.assertRaisesRegex(LearningAssetContractError,"FORMAL_BINDING"):

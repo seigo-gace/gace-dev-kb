@@ -677,6 +677,19 @@ def _validate_case_teacher_packet(packet):
                 or record.get("result_digest")!=_case_teacher_digest({k:v for k,v in record.items() if k!="result_digest"})):
             fail("LEARNING_CASE_TEACHER_STUDENT_INVALID")
     base,rev=initial["binding"],revision["binding"]
+    identity=["case-guidance-v1",initial["result_digest"]]
+    if "recoach" in base:fail("LEARNING_CASE_TEACHER_TRAJECTORY_BINDING")
+    if "recoach" in rev:
+        lineage=rev["recoach"]
+        if (not isinstance(lineage,dict) or set(lineage)!={"parent_effect_id","parent_receipt_digest",
+                    "parent_candidate_digest","parent_revision_result_digest","feedback_digest"}
+                or not isinstance(lineage["parent_effect_id"],str)
+                or not re.fullmatch(r"case-teacher-[a-f0-9]{64}",lineage["parent_effect_id"])
+                or lineage["parent_effect_id"]==rev.get("case_teacher_effect_id")
+                or not all(_case_teacher_hash(lineage[k]) for k in ("parent_receipt_digest","parent_candidate_digest",
+                    "parent_revision_result_digest","feedback_digest"))):
+            fail("LEARNING_CASE_TEACHER_RECOACH_LINEAGE_INVALID")
+        identity=["case-guidance-v2",initial["result_digest"],lineage]
     model=base.get("target_model")
     gate={"Qwen/Qwen3.5-4B":"qwen35","Qwen/Qwen2.5-Coder-7B-Instruct":"coder"}.get(model)
     if (gate is None or any(r["weight_identity"].get("gate_model")!=gate for r in (initial,revision))
@@ -685,7 +698,7 @@ def _validate_case_teacher_packet(packet):
             or not all(_case_teacher_hash(v) for v in (base.get("prompt_sha256"),rev.get("prompt_sha256"),rev.get("teacher_receipt_digest")))
             or revision.get("case_specific_teacher_review") is not True
             or rev.get("baseline_result_digest")!=initial["result_digest"]
-            or rev.get("case_teacher_effect_id")!="case-teacher-"+_case_teacher_digest(["case-guidance-v1",initial["result_digest"]])
+            or rev.get("case_teacher_effect_id")!="case-teacher-"+_case_teacher_digest(identity)
             or "guidance_digest" in rev
             or set(guidance)!={"feedback","correction","verification_criteria"}
             or not all(isinstance(v,str) and v.strip() and len(v.encode())<=6000 for v in guidance.values())
