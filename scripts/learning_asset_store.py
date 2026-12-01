@@ -1495,19 +1495,29 @@ def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=Non
                                              "LEARNING_RIGHTS_RECEIPT_EXPIRED_OR_INVALID"):
                 return None
             raise
-        checked.append((record,identity,decision))
+        checked.append((record,identity,decision,review))
         return review
-    reviews=_read_candidate_batch(root,ids,projector=project)
+    _read_candidate_batch(root,ids,projector=project)
     if len(set(observed))!=len(observed) or (identities is not None and sorted(observed)!=sorted(identities)):
         fail("LEARNING_PRACTICE_SOURCE_CHANGED")
-    reviews=[review for review in reviews if review is not None]
-    if not reviews:fail("LEARNING_PRACTICE_NO_AUTHORIZED_CASES")
-    for record,_,decision in checked:
-        current=read_rights(decision["binding"])
+    reviews=[]; confirmed=[]
+    for record,_,decision,review in checked:
+        try:
+            current=_json(_dump(read_rights(decision["binding"])).encode())
+            validate_rights_readback_shape(record,current,purpose="local_learning",target_model=target_model,now=int(time.time()))
+        except KeyError as exc:
+            if allow_partial and exc.args==(record["learning_asset_id"],):continue
+            raise
+        except LearningAssetContractError as exc:
+            if allow_partial and str(exc) in ("LEARNING_RIGHTS_RECEIPT_DENIED",
+                                             "LEARNING_RIGHTS_RECEIPT_EXPIRED_OR_INVALID"):
+                continue
+            raise
         if current!=decision:
             fail("LEARNING_PRACTICE_RIGHTS_CHANGED")
-        validate_rights_readback_shape(record,current,purpose="local_learning",target_model=target_model,now=int(time.time()))
-    return reviews,sha(_dump([x[2] for x in checked]).encode())
+        reviews.append(review);confirmed.append(decision)
+    if not reviews:fail("LEARNING_PRACTICE_NO_AUTHORIZED_CASES")
+    return reviews,sha(_dump(confirmed).encode())
 
 
 def read_consumed_student_practice(root: Path, *, target_model, dataset_version, consumption_digest, read_rights, allow_partial=False):

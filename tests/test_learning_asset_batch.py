@@ -236,6 +236,20 @@ class CandidateBatchTests(unittest.TestCase):
                 if binding["asset_id"]==self.ids[1]:raise KeyError(binding["asset_id"])
                 return rights(binding)
             self.assertEqual([e["asset_id"] for e in read_case(absent)["exercises"]],[self.ids[0]])
+            counts={}; grants={}
+            def revoked_during_readback(binding):
+                aid=binding["asset_id"]
+                counts[aid]=counts.get(aid,0)+1
+                result=rights(binding)
+                grants[aid]=dict(result)
+                if aid==self.ids[1] and counts[aid]>1:result["decision"]="denied"
+                return result
+            result=read_case(revoked_during_readback)
+            self.assertEqual([e["asset_id"] for e in result["exercises"]],[self.ids[0]])
+            self.assertEqual(result["rights_receipt_sha256"],store.sha(store._dump([grants[self.ids[0]]]).encode()))
+            counts.clear()
+            with self.assertRaisesRegex(LearningAssetContractError,"RECEIPT_DENIED"):
+                read_case(revoked_during_readback,False)
             with self.assertRaisesRegex(LearningAssetContractError,"NO_AUTHORIZED_CASES"):
                 read_case(lambda b:{**rights(b),"decision":"denied"})
             with self.assertRaisesRegex(LearningAssetContractError,"BINDING_MISMATCH"):
