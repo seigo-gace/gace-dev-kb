@@ -115,7 +115,16 @@ def project(dataset, row, *, source_sha, revision, source_file, row_index):
                                "source_row_sha256": sha(encoded(row)), "split": "train"},
             "curriculum_hint": {"qwen35": qwen, "coder": coder}}
 
-def prepare(source, out, *, dataset, revision, expected_sha, start=0, limit=100):
+def original_train_file(dataset, name):
+    # All three original providers declare a single train split. Bind the
+    # source-repository path rather than relabeling an arbitrary local file.
+    if dataset == "toolace" and name == "data.json":
+        return name
+    if dataset in ("owl-sft", "context-compaction") and isinstance(name, str) and re.fullmatch(r"data/train-\d{5}-of-\d{5}\.parquet", name):
+        return name
+    fail("PUBLIC_INTAKE_SOURCE_TRAIN_PATH_INVALID")
+
+def prepare(source, out, *, dataset, revision, expected_sha, source_file=None, start=0, limit=100):
     """Create an immutable, bounded v2 manifest; registration stays with KB."""
     if dataset not in SOURCES or not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{40}", revision):
         fail("PUBLIC_INTAKE_SOURCE_REVISION_INVALID")
@@ -124,13 +133,16 @@ def prepare(source, out, *, dataset, revision, expected_sha, start=0, limit=100)
     if type(start) is not int or start < 0 or type(limit) is not int or not 1 <= limit <= 1000:
         fail("PUBLIC_INTAKE_RANGE_INVALID")
     source, out = Path(source), Path(out)
+    source_file = original_train_file(dataset, source_file if source_file is not None else ("data/" + source.name if source.suffix.lower() == ".parquet" else source.name))
+    if source.suffix.lower() != Path(source_file).suffix.lower():
+        fail("PUBLIC_INTAKE_SOURCE_FORMAT_MISMATCH")
     if source.is_symlink() or not source.is_file() or source.stat().st_size == 0 or file_sha(source) != expected_sha:
         fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
     rows = []
     size = 0
     for index, row in enumerate(islice(read_rows(source), start, start + limit), start):
         line = encoded(project(dataset, row, source_sha=expected_sha, revision=revision,
-                               source_file=source.name, row_index=index)) + b"\n"
+                               source_file=source_file, row_index=index)) + b"\n"
         if size + len(line) > 16 * 1024 * 1024:
             fail("PUBLIC_INTAKE_BATCH_LIMIT")
         rows.append(line)
@@ -148,7 +160,7 @@ def prepare(source, out, *, dataset, revision, expected_sha, start=0, limit=100)
                       "verification": "source_claim_not_rights_grant"}) + b"\n"
     members = {"train.jsonl": (b"".join(rows), "training_sft", len(rows)),
                "sources.jsonl": (origin, "sources", 1)}
-    version_seed = sha(encoded([dataset, revision, expected_sha, source.name, start, len(rows)]))
+    version_seed = sha(encoded([dataset, revision, expected_sha, source_file, start, len(rows)]))
     version = "1.20261202." + str(int(version_seed[:24], 16))
     descriptors = {name: {"role": role, "source_id": source_id, "sha256": sha(raw),
                           "bytes": len(raw), "count": count, "lineage_sha256": [expected_sha]}
@@ -185,8 +197,9 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", required=True, choices=sorted(SOURCES))
     parser.add_argument("--revision", required=True)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--source-file", help="Exact training file path within the pinned source repository")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--limit", type=int, default=100)
     a = parser.parse_args()
     print(json.dumps(prepare(a.source, a.out, dataset=a.dataset, revision=a.revision,
-                             expected_sha=a.sha256, start=a.start, limit=a.limit)))
+                             expected_sha=a.sha256, source_file=a.source_file, start=a.start, limit=a.limit)))

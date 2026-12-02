@@ -4,6 +4,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 import learning_asset_public_intake as public
 import learning_asset_store as store
@@ -15,12 +16,18 @@ class PublicIntakeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
         (self.root / "data").mkdir()
-        self.src = self.root / "source.json"
+        self.src = self.root / "data.json"
         self.out = self.root / "inbox"
         self.rev = "a" * 40
 
     def prepare(self, dataset, rows, **kw):
+        self.src = self.root / ("data.json" if dataset == "toolace" else "train-00000-of-00001.parquet")
         self.src.write_text(json.dumps(rows), encoding="utf-8")
+        if dataset != "toolace":
+            # Projection fixture, not a claim of real Parquet execution.
+            with patch.object(public, "read_rows", return_value=iter(rows)):
+                return public.prepare(self.src, self.out, dataset=dataset, revision=self.rev,
+                                      expected_sha=public.file_sha(self.src), **kw)
         return public.prepare(self.src, self.out, dataset=dataset, revision=self.rev,
                               expected_sha=public.file_sha(self.src), **kw)
 
@@ -64,6 +71,14 @@ class PublicIntakeTests(unittest.TestCase):
         row = json.loads((pathlib.Path(b["manifest"]).parent / "train.jsonl").read_text())
         self.assertEqual(row["context"], compaction[0]["code_context"])
         self.assertEqual(row["reference_solution"]["line_labels"], ["KEEP", "DROP"])
+
+    def test_source_path_never_relabels_eval_as_train(self):
+        self.src.write_text("[]")
+        with self.assertRaisesRegex(LearningAssetContractError, "SOURCE_TRAIN_PATH_INVALID"):
+            public.prepare(self.src, self.out, dataset="owl-sft", revision=self.rev,
+                           expected_sha=public.file_sha(self.src), source_file="data/test-00000-of-00001.parquet")
+        self.assertEqual(public.original_train_file("toolace", "data.json"), "data.json")
+        self.assertEqual(public.original_train_file("owl-sft", "data/train-00000-of-00001.parquet"), "data/train-00000-of-00001.parquet")
 
     def test_bad_hash_and_unsupported_schema(self):
         self.src.write_text("[]")
