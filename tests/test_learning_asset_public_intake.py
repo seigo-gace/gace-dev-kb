@@ -72,6 +72,49 @@ class PublicIntakeTests(unittest.TestCase):
         self.assertEqual(row["context"], compaction[0]["code_context"])
         self.assertEqual(row["reference_solution"]["line_labels"], ["KEEP", "DROP"])
 
+    def test_actual_parquet_intake_and_resume(self):
+        import pyarrow as pa
+        import pyarrow.parquet as parquet
+        fixtures = {
+            "owl-sft": [
+                {"task_id": f"fixture-{i}", "question": "Find the source.",
+                 "conversations": [{"role": "system", "content": "Planner"},
+                                   {"role": "user", "content": f"Plan {i}"},
+                                   {"role": "assistant", "content": "Reference answer"}]}
+                for i in range(3)
+            ],
+            "context-compaction": [
+                {"query": f"Find line {i}", "code_context": "one\ntwo",
+                 "line_labels": ["KEEP", "DROP"], "compacted_context": "one"}
+                for i in range(3)
+            ],
+        }
+        for dataset, rows in fixtures.items():
+            with self.subTest(dataset=dataset):
+                source = self.root / dataset / "train-00000-of-00001.parquet"
+                source.parent.mkdir()
+                parquet.write_table(pa.Table.from_pylist(rows), source, row_group_size=1)
+                digest = public.file_sha(source)
+                kwargs = dict(dataset=dataset, revision=self.rev, expected_sha=digest)
+                first = public.prepare(source, self.out, limit=2, **kwargs)
+                second = public.prepare(source, self.out, start=first["next_index"], limit=2, **kwargs)
+                self.assertEqual((first["rows"], second["rows"], second["next_index"]), (2, 1, 3))
+                self.assertEqual(first, public.prepare(source, self.out, limit=2, **kwargs))
+                for batch, indices in ((first, [0, 1]), (second, [2])):
+                    manifest = pathlib.Path(batch["manifest"])
+                    projected = [json.loads(line) for line in
+                                 (manifest.parent / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual([row["source_locator"]["row_index"] for row in projected], indices)
+                    for row, idx in zip(projected, indices):
+                        self.assertEqual(row["source_locator"]["source_row_sha256"],
+                                         public.sha(public.encoded(rows[idx])))
+                        self.assertEqual(row["source_locator"]["file_sha256"], digest)
+                        self.assertEqual(row["source_locator"]["split"], "train")
+                        self.assertEqual(row["verification_status"], "candidate_original_unverified")
+                    receipt = store.register_original_manifest(self.root, manifest, batch["manifest_sha256"])
+                    self.assertEqual(receipt["status"], "REGISTERED")
+                self.assertEqual(public.file_sha(source), digest)
+
     def test_source_path_never_relabels_eval_as_train(self):
         self.src.write_text("[]")
         with self.assertRaisesRegex(LearningAssetContractError, "SOURCE_TRAIN_PATH_INVALID"):
