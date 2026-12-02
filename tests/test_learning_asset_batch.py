@@ -134,7 +134,17 @@ class CandidateBatchTests(unittest.TestCase):
             nxt={"dataset_version":"next-v2","target_model":model,"asset_ids":self.ids,"dev_holdout_digest":"1"*64,
                  "logical_batch_digest":"2"*64,
                  "full_replay":{"dataset_version":version,"consumption_digest":read(version,"a"*64)["consumption_digest"]}}
-            store._assert_batch_not_previously_consumed(db,nxt)
+            retained=store._assert_batch_not_previously_consumed(db,nxt)
+            self.assertEqual(retained,{self.ids[0]})
+            old_row={"source_asset_id":self.ids[0],"teacher_model":None,"provenance":"local_independently_verified"}
+            new_row={"source_asset_id":self.ids[1],"teacher_model":"deepseek/deepseek-v4.1-flash-1017",
+                     "provenance":"case_teacher_verified"}
+            self.assertEqual(store._teacher_replay_retained([old_row,new_row],retained),[self.ids[0]])
+            for rows,allowed in (([old_row,new_row],set()),([old_row],retained),
+                                  ([old_row,{**new_row,"teacher_model":None}],retained),
+                                  ([old_row,{**new_row,"provenance":"local_independently_verified"}],retained)):
+                with self.assertRaisesRegex(LearningAssetContractError,"TEACHER_ONLY_REQUIRED"):
+                    store._teacher_replay_retained(rows,allowed)
             with self.assertRaisesRegex(LearningAssetContractError,"REPLAY_BINDING"):
                 store._assert_batch_not_previously_consumed(db,{**nxt,"asset_ids":[self.ids[0]]})
             with self.assertRaisesRegex(LearningAssetContractError,"REPLAY_PARENT_NOT_CONSUMED"):
