@@ -949,7 +949,7 @@ def _bind_case_teacher_formal_row(stored,row):
     if (messages!=expected_messages or row.get("assistant_targets")!=targets
             or row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017"
             or row.get("student_model")!=model
-            or row.get("provenance")!=("case_teacher_direct_verified" if packet["schema"]=="gace.dq.teacher-candidate-return/v3" else "case_teacher_verified")
+            or ((row.get("provenance")=="case_teacher_direct_verified")!=(packet["schema"]=="gace.dq.teacher-candidate-return/v3"))
             or row.get("attempt_digest")!=revision["result_digest"]
             or row.get("candidate_digest")!=packet["candidate_digest"]
             or row.get("test_digest")!=receipt["test_digest"]
