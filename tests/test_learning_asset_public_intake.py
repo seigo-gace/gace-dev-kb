@@ -137,6 +137,39 @@ class PublicIntakeTests(unittest.TestCase):
             with self.assertRaisesRegex(LearningAssetContractError, "PUBLIC_INTAKE_BATCH_LIMIT"):
                 self.prepare("toolace", rows)
 
+    def test_failed_publish_leaves_version_free_for_exact_retry(self):
+        rows = [{"system": "Fixture system", "conversations": [
+            {"from": "user", "value": "Task"},
+            {"from": "assistant", "value": "Reference"}]}]
+        original_open = pathlib.Path.open
+        def fail_manifest(path, mode="r", *args, **kwargs):
+            if path.name == "manifest.json" and mode == "xb":
+                raise OSError("fixture interrupted write")
+            return original_open(path, mode, *args, **kwargs)
+        with patch.object(pathlib.Path, "open", new=fail_manifest):
+            with self.assertRaisesRegex(OSError, "interrupted write"):
+                self.prepare("toolace", rows)
+        self.assertEqual(list(self.out.iterdir()), [])
+        before = public.file_sha(self.src)
+        result = self.prepare("toolace", rows)
+        self.assertEqual(result, self.prepare("toolace", rows))
+        self.assertEqual(public.file_sha(self.src), before)
+        receipt = store.register_original_manifest(self.root, pathlib.Path(result["manifest"]),
+                                                   result["manifest_sha256"])
+        self.assertEqual(receipt["status"], "REGISTERED")
+
+    def test_existing_partial_output_is_never_overwritten(self):
+        rows = [{"system": "Fixture system", "conversations": [
+            {"from": "user", "value": "Task"},
+            {"from": "assistant", "value": "Reference"}]}]
+        result = self.prepare("toolace", rows)
+        target = pathlib.Path(result["manifest"]).parent
+        (target / "manifest.json").unlink()
+        before = {p.name: p.read_bytes() for p in target.iterdir()}
+        with self.assertRaisesRegex(LearningAssetContractError, "PUBLIC_INTAKE_OUTPUT_CONFLICT"):
+            self.prepare("toolace", rows)
+        self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, before)
+
     def test_source_path_never_relabels_eval_as_train(self):
         self.src.write_text("[]")
         with self.assertRaisesRegex(LearningAssetContractError, "SOURCE_TRAIN_PATH_INVALID"):

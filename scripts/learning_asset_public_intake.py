@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import re
+import tempfile
 from itertools import islice
 from pathlib import Path
 from learning_asset_original_intake import GENERIC_SCHEMA, parse, sha
@@ -175,7 +176,7 @@ def prepare(source, out, *, dataset, revision, expected_sha, source_file=None, s
     # A repeat may reuse only identical files. Never silently replace a partial
     # or conflicting output directory, or touch the original input file.
     target = out / version
-    if target.exists():
+    def verify_existing():
         if target.is_symlink() or not target.is_dir() or set(p.name for p in target.iterdir()) != set(members) | {"manifest.json"}:
             fail("PUBLIC_INTAKE_OUTPUT_CONFLICT")
         for name, (raw, _, _) in members.items():
@@ -185,13 +186,31 @@ def prepare(source, out, *, dataset, revision, expected_sha, source_file=None, s
         p = target / "manifest.json"
         if p.is_symlink() or not p.is_file() or p.read_bytes() != manifest:
             fail("PUBLIC_INTAKE_OUTPUT_CONFLICT")
+
+    if target.exists() or target.is_symlink():
+        verify_existing()
     else:
-        target.mkdir(parents=True, exist_ok=False)
-        for name, (raw, _, _) in members.items():
-            with (target / name).open("xb") as stream:
-                stream.write(raw)
-        with (target / "manifest.json").open("xb") as stream:
-            stream.write(manifest)
+        # Publish only a complete batch. An interrupted write never occupies
+        # the deterministic version path. Stage on the same filesystem so the
+        # existing single KB writer can publish by one directory rename.
+        out.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".public-intake-", dir=out) as temporary:
+            stage = Path(temporary) / version
+            stage.mkdir()
+            for name, (raw, _, _) in members.items():
+                with (stage / name).open("xb") as stream:
+                    stream.write(raw)
+            with (stage / "manifest.json").open("xb") as stream:
+                stream.write(manifest)
+            if target.exists() or target.is_symlink():
+                verify_existing()
+            else:
+                try:
+                    stage.rename(target)
+                except OSError:
+                    if not (target.exists() or target.is_symlink()):
+                        raise
+                    verify_existing()
     return {"manifest": str(target / "manifest.json"), "manifest_sha256": sha(manifest),
             "version": version, "rows": len(rows), "next_index": start + len(rows),
             "source_sha256": expected_sha, "candidate_only": True}
