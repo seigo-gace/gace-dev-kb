@@ -1970,9 +1970,10 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
         retained=_assert_batch_not_previously_consumed(db,snapshot,verified_records={r["learning_asset_id"]:r for r in all_records})
         if teacher_only:
             replay_ids=_teacher_replay_retained(rows,retained)
-            if replay_ids:
-                # Same authenticated formal reader; no new schema/store or
-                # permission. Older non-replay readers retain their contract.
+            if replay_ids and any(row.get("teacher_model") is None for row in rows):
+                # Only mixed replay needs this additional owner readback.
+                # All-teacher and non-replay batches remain compatible with
+                # the prior Core response shape.
                 body["retained_replay_asset_ids"]=replay_ids
         db.execute("CREATE TABLE IF NOT EXISTS formal_training_snapshots(version TEXT PRIMARY KEY, snapshot_sha TEXT NOT NULL, metadata TEXT NOT NULL)")
         prior=db.execute("SELECT snapshot_sha,metadata FROM formal_training_snapshots WHERE version=?",(dataset_version,)).fetchone()
