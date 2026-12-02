@@ -137,11 +137,11 @@ def _read_dq_case_result(packet,rubric,*,mode,runner=subprocess.run):
              "/app/server/command-module/teaching-case-evaluation.cjs",mode]
     try:
         result=runner(command,input=payload,capture_output=True,timeout=100 if mode=="evaluate" else 45,check=False)
-        if (mode=="evaluate" and result.returncode==1 and not result.stdout
-                and result.stderr in (b"CASE_EVAL_USER_WORK_ACTIVE\n",b"CASE_EVAL_USER_WORK_ACTIVE\r\n")):
-            # The existing evaluator refused before new inference. Preserve
-            # only this exact bounded state; other failures remain denied.
-            fail("CASE_EVAL_USER_WORK_ACTIVE")
+        if mode=="evaluate" and result.returncode==1 and not result.stdout:
+            # Only exact bounded pre-inference states are case-local.
+            for code in ("CASE_EVAL_USER_WORK_ACTIVE","CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"):
+                if result.stderr in (code.encode()+b"\n",code.encode()+b"\r\n"):
+                    fail(code)
         if result.returncode!=0 or not 0<len(result.stdout)<=(256*1024 if mode=="read-failure" else 16384):
             fail("LEARNING_CASE_TEACHER_VERIFICATION_NOT_AVAILABLE")
         proof=json.loads(result.stdout)
@@ -318,9 +318,9 @@ class CoreSession:
                 print(json.dumps({"event":"KB_OWNER_DENIED","operation":request["op"],"code":code},sort_keys=True),file=sys.stderr,flush=True)
                 busy = (request["op"] == "evaluate_case_teacher_candidate"
                         and isinstance(exc, LearningAssetContractError)
-                        and code == "CASE_EVAL_USER_WORK_ACTIVE")
+                        and code in ("CASE_EVAL_USER_WORK_ACTIVE","CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"))
                 reply = {"schema": SCHEMA, "id": ident, "ok": False,
-                         "error": "CASE_EVAL_USER_WORK_ACTIVE" if busy else "OWNER_DENIED"}
+                         "error": code if busy else "OWNER_DENIED"}
             finally:
                 self.normalizer = None
             write_frame(sink, reply)

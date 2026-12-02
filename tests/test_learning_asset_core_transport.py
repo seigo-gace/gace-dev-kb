@@ -97,6 +97,38 @@ class CoreTransportTests(unittest.TestCase):
         self.assertEqual(transport.read_frame(sink)["error"],"CASE_EVAL_USER_WORK_ACTIVE")
         self.assertEqual(transport.read_frame(sink)["error"],"OWNER_DENIED")
 
+    def test_exact_independent_reviewer_unavailable_is_distinct_from_denial(self):
+        import subprocess
+        from unittest.mock import Mock
+        runner=Mock(return_value=subprocess.CompletedProcess([],1,b"",b"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE\n"))
+        # Keep platform and fixed executable checks while avoiding real SSH.
+        class FakePath:
+            def __truediv__(self,part):return self
+            def is_file(self):return True
+            def __str__(self):return "fixture-ssh"
+        fake_os=Mock(name="fixture_os")
+        fake_os.name="nt"
+        fake_os.environ={"WINDIR":"fixture"}
+        with patch.object(transport,"os",fake_os),patch.object(transport,"Path",return_value=FakePath()):
+            with self.assertRaisesRegex(LearningAssetContractError,"^CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE$"):
+                transport._read_dq_case_result({}, {},mode="evaluate",runner=runner)
+            with self.assertRaisesRegex(LearningAssetContractError,"VERIFICATION_NOT_AVAILABLE"):
+                transport._read_dq_case_result({}, {},mode="read",runner=runner)
+            runner.return_value=subprocess.CompletedProcess([],1,b"",b"prefix CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE\n")
+            with self.assertRaisesRegex(LearningAssetContractError,"VERIFICATION_NOT_AVAILABLE"):
+                transport._read_dq_case_result({}, {},mode="evaluate",runner=runner)
+        source,sink=io.BytesIO(),io.BytesIO()
+        transport.write_frame(source,{"schema":transport.SCHEMA,"state":"READY"})
+        for op,args in (("evaluate_case_teacher_candidate",[{}]),("read_teacher_case_input",["m","a","d"])):
+            transport.write_frame(source,{"schema":transport.SCHEMA,"id":"a"*32,"op":op,"args":args})
+        source.seek(0)
+        session=transport.CoreSession(pathlib.Path("."))
+        with patch.object(session,"call",side_effect=LearningAssetContractError("CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE")):
+            session.serve(source,sink)
+        sink.seek(0)
+        self.assertEqual(transport.read_frame(sink)["error"],"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE")
+        self.assertEqual(transport.read_frame(sink)["error"],"OWNER_DENIED")
+
     def test_supervisor_reconnects_without_replaying_requests(self):
         from unittest.mock import Mock
         attempts=Mock(side_effect=[LearningAssetContractError("LEARNING_CORE_TRANSPORT_FAILED"),
