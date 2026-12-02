@@ -19,6 +19,7 @@ SOURCES = {
     "toolace": ("Team-ACE/ToolACE", "apache-2.0", "G1/G5/G7", "C6"),
     "owl-sft": ("camel-ai/OWL-SFT", "apache-2.0", "G1/G3/G5/G6/G7", "C6"),
     "context-compaction": ("davanstrien/context-compaction-poc", "mit", "G1/G5/G6/G7", "C6"),
+    "opencoder-stage2": ("OpenCoder-LLM/opc-sft-stage2", "mit", "G3", "C1/C2/C3"),
 }
 def fail(code):
     raise LearningAssetContractError(code)
@@ -72,7 +73,22 @@ def project(dataset, row, *, source_sha, revision, source_file, row_index):
         fail("PUBLIC_INTAKE_ROW_INVALID")
     repo, license_id, qwen, coder = SOURCES[dataset]
     url = f"https://huggingface.co/datasets/{repo}/tree/{revision}"
-    if dataset == "context-compaction":
+    if dataset == "opencoder-stage2":
+        # OpenCoder educational_instruct is a code exercise with an independent
+        # reference program and tests. Keep all answers/tests out of the teacher
+        # input view; their presence does not certify them as executable or correct.
+        instruction=text_field(row.get("instruction"))
+        output=text_field(row.get("output"))
+        code=text_field(row.get("code"))
+        entry_point=text_field(row.get("entry_point"))
+        tests=row.get("testcase")
+        if (not isinstance(tests,list) or not tests
+                or any(not isinstance(x,str) or not x.strip() for x in tests)):
+            fail("PUBLIC_INTAKE_ROW_INVALID")
+        context="Solve the supplied programming exercise. Provide a complete implementation and explain its verification conditions."
+        reference={"output":output,"code":code,"entry_point":entry_point,"testcase":tests}
+        family=sha(encoded([" ".join(instruction.casefold().split())]))
+    elif dataset == "context-compaction":
         instruction = "Select relevant lines verbatim for this task: " + text_field(row.get("query"))
         context = text_field(row.get("code_context"))
         labels = row.get("line_labels")
@@ -121,6 +137,10 @@ def project(dataset, row, *, source_sha, revision, source_file, row_index):
 def original_train_file(dataset, name):
     # All three original providers declare a single train split. Bind the
     # source-repository path rather than relabeling an arbitrary local file.
+    # Only the confirmed educational config is connected here. Other configs
+    # and evaluation-derived material must retain their own schema and split.
+    if dataset == "opencoder-stage2" and isinstance(name,str) and re.fullmatch(r"educational_instruct/train-\d{5}-of-\d{5}\.parquet",name):
+        return name
     if dataset == "toolace" and name == "data.json":
         return name
     if dataset in ("owl-sft", "context-compaction") and isinstance(name, str) and re.fullmatch(r"data/train-\d{5}-of-\d{5}\.parquet", name):

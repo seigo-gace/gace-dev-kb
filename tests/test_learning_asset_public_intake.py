@@ -115,6 +115,40 @@ class PublicIntakeTests(unittest.TestCase):
                     self.assertEqual(receipt["status"], "REGISTERED")
                 self.assertEqual(public.file_sha(source), digest)
 
+    def test_opencoder_educational_candidates_preserve_reference_and_train_scope(self):
+        import pyarrow as pa
+        import pyarrow.parquet as parquet
+        source=self.root/"educational_instruct"/"train-00000-of-00001.parquet"
+        source.parent.mkdir()
+        fixture={"seq_id":1,"instruction":"Implement a bounded sum","output":"Reference explanation",
+                 "code":"def bounded_sum(a,b): return a+b","entry_point":"bounded_sum",
+                 "testcase":["assert bounded_sum(1,2)==3"]}
+        parquet.write_table(pa.Table.from_pylist([fixture]),source)
+        source_sha=public.file_sha(source)
+        args=dict(dataset="opencoder-stage2",revision=self.rev,expected_sha=source_sha,
+                  source_file="educational_instruct/train-00000-of-00001.parquet")
+        result=public.prepare(source,self.out,**args)
+        manifest=pathlib.Path(result["manifest"])
+        row=json.loads((manifest.parent/"train.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(row["instruction"],fixture["instruction"])
+        self.assertEqual(row["reference_solution"],{k:fixture[k] for k in ("output","code","entry_point","testcase")})
+        self.assertNotIn(fixture["code"],row["context"])
+        self.assertNotIn(fixture["testcase"][0],row["context"])
+        self.assertEqual(row["source_locator"]["source_row_sha256"],public.sha(public.encoded(fixture)))
+        self.assertEqual(row["source_locator"]["split"],"train")
+        self.assertEqual(public.prepare(source,self.out,**args),result)
+        receipt=store.register_original_manifest(self.root,manifest,result["manifest_sha256"])
+        self.assertEqual(receipt["status"],"REGISTERED")
+        self.assertEqual(public.file_sha(source),source_sha)
+        for name in ("educational_instruct/test-00000-of-00001.parquet",
+                     "mceval_instruct/train-00000-of-00001.parquet",
+                     "evol_instruct/train-00000-of-00001.parquet"):
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_TRAIN_PATH_INVALID"):
+                public.prepare(source,self.out,**{**args,"source_file":name})
+        with self.assertRaisesRegex(LearningAssetContractError,"ROW_INVALID"):
+            public.project("opencoder-stage2",{**fixture,"testcase":[]},
+                           source_sha=source_sha,revision=self.rev,source_file=args["source_file"],row_index=0)
+
     def test_byte_bounded_batch_resumes_without_skipping_rows(self):
         rows = [{"system": "Fixture system", "conversations": [
             {"from": "user", "value": f"Task {i}"},
