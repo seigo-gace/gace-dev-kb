@@ -917,7 +917,8 @@ def project_case_teacher_formal_row(stored,context,model_format):
          "source_sha256":record["source_sha256"],"case_id":record["case_id"],
          "scenario_group":record["example_group_id"],"dataset_version":context["dataset_version"],
          "dataset_split":record["provenance"]["kind"],"student_model":model,
-         "teacher_model":"deepseek/deepseek-v4.1-flash-1017","provenance":"case_teacher_verified",
+         "teacher_model":"deepseek/deepseek-v4.1-flash-1017",
+         "provenance":"case_teacher_direct_verified" if packet["schema"]=="gace.dq.teacher-candidate-return/v3" else "case_teacher_verified",
          "rights_decision_ref":context["rights_decision_ref"],"verifier_digest":proof["evidence_sha256"],
          "attempt_digest":_case_teacher_answer(packet)["result_digest"],"candidate_digest":packet["candidate_digest"],
          "test_digest":proof["test_digest"],"evidence_digest":proof["evidence_sha256"],
@@ -948,6 +949,7 @@ def _bind_case_teacher_formal_row(stored,row):
     if (messages!=expected_messages or row.get("assistant_targets")!=targets
             or row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017"
             or row.get("student_model")!=model
+            or row.get("provenance")!=("case_teacher_direct_verified" if packet["schema"]=="gace.dq.teacher-candidate-return/v3" else "case_teacher_verified")
             or row.get("attempt_digest")!=revision["result_digest"]
             or row.get("candidate_digest")!=packet["candidate_digest"]
             or row.get("test_digest")!=receipt["test_digest"]
