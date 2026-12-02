@@ -328,6 +328,27 @@ class CoreTransportTests(unittest.TestCase):
                 with patch.object(transport,"evaluate_dq_case_candidate",return_value=outcome) as dq:
                     self.assertEqual(connected.call("evaluate_case_teacher_candidate",[packet]),outcome)
                     dq.assert_called_once_with(packet,rubric)
+            # An explicit independent owner's saved evidence is the same
+            # source at evaluation and registration. No model invocation.
+            from unittest.mock import Mock
+            independent=Mock(return_value=dq_proof)
+            pinned=transport.CoreSession(root,{**callbacks,"read_case_rubric":lambda _:rubric,
+                                             "read_case_verification":independent})
+            with patch.object(transport,"evaluate_dq_case_candidate") as unused:
+                self.assertEqual(pinned.call("evaluate_case_teacher_candidate",[packet]),dq_proof)
+                independent.assert_called_once_with(packet)
+                independent.return_value=rejected
+                self.assertEqual(pinned.call("evaluate_case_teacher_candidate",[packet]),rejected)
+                independent.return_value=proof
+                with self.assertRaisesRegex(LearningAssetContractError,"RUBRIC_CHANGED"):
+                    pinned.call("evaluate_case_teacher_candidate",[packet])
+                independent.return_value={"decision":"PASS"}
+                with self.assertRaises(LearningAssetContractError):
+                    pinned.call("evaluate_case_teacher_candidate",[packet])
+                independent.side_effect=LearningAssetContractError("VERIFICATION_NOT_AVAILABLE")
+                with self.assertRaisesRegex(LearningAssetContractError,"VERIFICATION_NOT_AVAILABLE"):
+                    pinned.call("evaluate_case_teacher_candidate",[packet])
+                unused.assert_not_called()
             with patch.object(transport,"evaluate_dq_case_candidate",return_value={"decision":"PASS"}):
                 with self.assertRaises(LearningAssetContractError):
                     connected.call("evaluate_case_teacher_candidate",[packet])

@@ -212,6 +212,7 @@ class CoreSession:
                 return json.loads(json.dumps(self.receipt, allow_nan=False))
             callbacks = dict(authority)
             case_verifier=callbacks.pop("read_case_verification",None)
+            configured_case_verifier=case_verifier is not None
             rubric_reader=callbacks.pop("read_case_rubric",None)
             callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
@@ -230,7 +231,11 @@ class CoreSession:
                 self.readers["read_case_teacher_feedback"]=read_feedback
                 def evaluate_candidate(packet):
                     rubric=read_rubric(packet)
-                    proof=evaluate_dq_case_candidate(packet,rubric)
+                    # Reuse the explicitly configured independent owner. The
+                    # same owner already supplies registration proof. A failed
+                    # owner read must not fall through to another evaluator.
+                    proof=(case_verifier(packet) if configured_case_verifier
+                           else evaluate_dq_case_candidate(packet,rubric))
                     decision=proof.get("decision") if isinstance(proof,dict) else None
                     _validate_case_teacher_verification(packet,proof,expected_decision=decision)
                     if (proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]
