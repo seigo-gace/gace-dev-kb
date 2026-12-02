@@ -645,8 +645,48 @@ def _case_teacher_hash(value):
     return isinstance(value,str) and bool(re.fullmatch("[a-f0-9]{64}",value))
 
 
+def _case_teacher_answer(packet):
+    return packet["teacher_answer"] if packet["schema"]=="gace.dq.teacher-candidate-return/v3" else packet["revision"]
+
+
+def _validate_direct_case_teacher_packet(packet):
+    fields={"schema","source","teacher_answer","data_class","training_execution_authorized",
+            "external_transmission_authorized","candidate_digest"}
+    if (set(packet)!=fields or packet["data_class"]!="LOCAL_ONLY"
+            or packet["training_execution_authorized"] is not False
+            or packet["external_transmission_authorized"] is not False
+            or packet["candidate_digest"]!=_case_teacher_digest({k:v for k,v in packet.items() if k!="candidate_digest"})):
+        fail("LEARNING_CASE_TEACHER_PACKET_INVALID")
+    source,answer=packet["source"],packet["teacher_answer"]
+    if (not isinstance(source,dict) or source.get("schema")!="gace.kb.original-candidate-review-input.v1"
+            or source.get("authority")!="CANDIDATE_REVIEW_ONLY" or source.get("execution_authorized") is not False
+            or source.get("kind") not in ("sft","recovery")
+            or source.get("review_sha256")!=_case_teacher_digest({k:v for k,v in source.items() if k!="review_sha256"})):
+        fail("LEARNING_CASE_TEACHER_SOURCE_INVALID")
+    _id(source.get("asset_id"))
+    if (not isinstance(answer,dict) or set(answer)!={"schema","binding","answer","finish_reason","data_class",
+                "quality_status","training_execution_authorized","result_digest"}
+            or answer["schema"]!="gace.ai-core.direct-teacher-answer/v1" or answer["finish_reason"]!="stop"
+            or answer["data_class"]!="LOCAL_ONLY" or answer["quality_status"]!="NOT_INDEPENDENTLY_VERIFIED"
+            or answer["training_execution_authorized"] is not False or not isinstance(answer["answer"],str)
+            or not answer["answer"].strip() or answer["result_digest"]!=_case_teacher_digest({k:v for k,v in answer.items() if k!="result_digest"})):
+        fail("LEARNING_CASE_TEACHER_DIRECT_ANSWER_INVALID")
+    b=answer["binding"]
+    keys={"asset_id","case_id","review_sha256","target_model"}
+    if (not isinstance(b,dict) or set(b)!=keys|{"case_teacher_effect_id","teacher_receipt_digest","request_digest"}
+            or any(b[k]!=source.get(k) for k in ("asset_id","case_id","review_sha256"))
+            or b["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")
+            or not all(_case_teacher_hash(b[k]) for k in ("request_digest","teacher_receipt_digest"))
+            or b["case_teacher_effect_id"]!="case-teacher-direct-"+_case_teacher_digest(
+                ["direct-teacher-v1",{k:b[k] for k in keys},b["request_digest"]])):
+        fail("LEARNING_CASE_TEACHER_TRAJECTORY_BINDING")
+    return source,b["target_model"]
+
+
 def _validate_case_teacher_packet(packet):
     """Bind a Core-owned complete trajectory, not a caller's quality verdict."""
+    if isinstance(packet,dict) and packet.get("schema")=="gace.dq.teacher-candidate-return/v3":
+        return _validate_direct_case_teacher_packet(packet)
     fields={"schema","source","initial","teacher_guidance","revision","data_class",
             "training_execution_authorized","external_transmission_authorized","candidate_digest"}
     if (not isinstance(packet,dict) or set(packet)!=fields
@@ -710,7 +750,7 @@ def _validate_case_teacher_packet(packet):
 def _validate_case_teacher_verification(packet,proof,*,expected_decision="PASS"):
     fields={"schema","candidate_digest","source_review_sha256","revision_result_digest","owner_id",
             "method","test_digest","evidence_sha256","decision","receipt_sha256"}
-    source=packet["source"];revision=packet["revision"]
+    source=packet["source"];revision=_case_teacher_answer(packet)
     if (not isinstance(proof,dict) or set(proof)!=fields
             or proof["schema"]!="gace.kb.case-teacher-verification/v1"
             or proof["candidate_digest"]!=packet["candidate_digest"]
@@ -810,8 +850,9 @@ def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verifica
     descriptors={name:{"role":"training_"+source["kind"],"source_id":case,
         "sha256":sha(member),"bytes":len(member),"count":1,
         "lineage_sha256":[source["archive_sha256"],source["source_sha256"],source["review_sha256"],
-                         candidate,packet["initial"]["result_digest"],packet["revision"]["result_digest"],
-                         packet["revision"]["binding"]["teacher_receipt_digest"],proof["receipt_sha256"]]}}
+                         candidate,*([packet["initial"]["result_digest"]] if "initial" in packet else []),
+                         _case_teacher_answer(packet)["result_digest"],
+                         _case_teacher_answer(packet)["binding"]["teacher_receipt_digest"],proof["receipt_sha256"]]}}
     bundle=build_generic(version,descriptors,{name:member})
     result=_register_raw(root,bundle,sha(bundle))
     return {"schema":"gace.kb.teacher-candidate-return/v2","status":result["status"],
@@ -832,12 +873,13 @@ def project_case_teacher_messages(packet,proof,record_kind,system):
     if source["kind"]=="recovery":
         if record_kind!="RECOVERY":
             fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
-        messages.extend([{"role":"assistant","content":packet["initial"]["answer"]},
+        if packet["schema"]=="gace.dq.teacher-candidate-return/v2":
+            messages.extend([{"role":"assistant","content":packet["initial"]["answer"]},
                          {"role":"user","content":_dump({"case_specific_teacher_guidance":packet["teacher_guidance"],
                            "task":"Correct the original answer using the supplied guidance. Preserve the original requirements."})}])
     elif record_kind not in ("NATURAL_DIALOGUE","CODE_PATCH"):
         fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
-    messages.append({"role":"assistant","content":packet["revision"]["answer"]})
+    messages.append({"role":"assistant","content":_case_teacher_answer(packet)["answer"]})
     return messages,[len(messages)-1]
 
 
@@ -877,7 +919,7 @@ def project_case_teacher_formal_row(stored,context,model_format):
          "dataset_split":record["provenance"]["kind"],"student_model":model,
          "teacher_model":"deepseek/deepseek-v4.1-flash-1017","provenance":"case_teacher_verified",
          "rights_decision_ref":context["rights_decision_ref"],"verifier_digest":proof["evidence_sha256"],
-         "attempt_digest":packet["revision"]["result_digest"],"candidate_digest":packet["candidate_digest"],
+         "attempt_digest":_case_teacher_answer(packet)["result_digest"],"candidate_digest":packet["candidate_digest"],
          "test_digest":proof["test_digest"],"evidence_digest":proof["evidence_sha256"],
          **{k:v for k,v in model_format.items() if k!="system"},
          "messages":messages,"assistant_targets":targets,
@@ -898,7 +940,7 @@ def _bind_case_teacher_formal_row(stored,row):
     source,model=_validate_case_teacher_packet(packet)
     receipt=_json(raw["verification_json"].encode())
     _validate_case_teacher_verification(packet,receipt)
-    revision=packet["revision"]
+    revision=_case_teacher_answer(packet)
     messages=row.get("messages")
     if not isinstance(messages,list) or not messages or not isinstance(messages[0],dict):
         fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
@@ -928,7 +970,7 @@ def register_teacher_candidate(root: Path, packet, *, read_rights=None, read_cas
     permission is issued here. Formal v2 rows still require the existing
     read_rights and read_verified_row owners.
     """
-    if isinstance(packet,dict) and packet.get("schema")=="gace.dq.teacher-candidate-return/v2":
+    if isinstance(packet,dict) and packet.get("schema") in ("gace.dq.teacher-candidate-return/v2","gace.dq.teacher-candidate-return/v3"):
         return register_case_teacher_candidate(root,packet,read_rights=read_rights,
                                                read_case_verification=read_case_verification)
     from learning_asset_original_intake import build_generic
