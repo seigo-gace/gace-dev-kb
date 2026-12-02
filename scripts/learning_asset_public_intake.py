@@ -1,0 +1,192 @@
+"""Prepare original public-dataset candidates for the existing v2 intake.
+
+No dataset downloads, teacher calls, rights grants or model updates. The
+original file stays untouched; every projected row points to its exact source.
+"""
+import argparse
+import hashlib
+import json
+import re
+from itertools import islice
+from pathlib import Path
+from learning_asset_original_intake import GENERIC_SCHEMA, parse, sha
+from learning_asset_contract import LearningAssetContractError
+
+SOURCES = {
+    "toolace": ("Team-ACE/ToolACE", "apache-2.0", "G1/G5/G7", "C6"),
+    "owl-sft": ("camel-ai/OWL-SFT", "apache-2.0", "G1/G3/G5/G6/G7", "C6"),
+    "context-compaction": ("davanstrien/context-compaction-poc", "mit", "G1/G5/G6/G7", "C6"),
+}
+def fail(code):
+    raise LearningAssetContractError(code)
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+def file_sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+def text_field(value):
+    if not isinstance(value, str) or not value.strip():
+        fail("PUBLIC_INTAKE_ROW_INVALID")
+    return value
+
+def read_rows(path):
+    suffix = path.suffix.lower()
+    if suffix == ".parquet":
+        try:
+            import pyarrow.parquet as parquet
+        except ImportError as exc:
+            raise LearningAssetContractError("PUBLIC_INTAKE_PARQUET_READER_MISSING") from exc
+        with parquet.ParquetFile(path) as reader:
+            for batch in reader.iter_batches(batch_size=128):
+                yield from batch.to_pylist()
+    elif suffix == ".json":
+        # The original ToolACE JSON array is about 37 MB. Larger sources
+        # must use a bounded streaming reader rather than an unbounded load.
+        if path.stat().st_size > 64 * 1024 * 1024:
+            fail("PUBLIC_INTAKE_JSON_ARRAY_LIMIT")
+        value = parse(path.read_bytes())
+        if not isinstance(value, list):
+            fail("PUBLIC_INTAKE_JSON_ARRAY_REQUIRED")
+        yield from value
+    elif suffix == ".jsonl":
+        with path.open("rb") as stream:
+            for line in stream:
+                if not line.strip():
+                    fail("PUBLIC_INTAKE_ROW_INVALID")
+                yield parse(line)
+    else:
+        fail("PUBLIC_INTAKE_FORMAT_UNSUPPORTED")
+
+def project(dataset, row, *, source_sha, revision, source_file, row_index):
+    if dataset not in SOURCES or not isinstance(row, dict):
+        fail("PUBLIC_INTAKE_ROW_INVALID")
+    repo, license_id, qwen, coder = SOURCES[dataset]
+    url = f"https://huggingface.co/datasets/{repo}/tree/{revision}"
+    if dataset == "context-compaction":
+        instruction = "Select relevant lines verbatim for this task: " + text_field(row.get("query"))
+        context = text_field(row.get("code_context"))
+        labels = row.get("line_labels")
+        if not isinstance(labels, list) or not labels or any(x not in ("KEEP", "DROP") for x in labels):
+            fail("PUBLIC_INTAKE_ROW_INVALID")
+        reference = {"line_labels": labels, "compacted_context": text_field(row.get("compacted_context"))}
+        family = sha(encoded([row["query"], row["code_context"]]))
+    else:
+        conversation = row.get("conversations")
+        if not isinstance(conversation, list) or not conversation:
+            fail("PUBLIC_INTAKE_ROW_INVALID")
+        role, content = ("from", "value") if dataset == "toolace" else ("role", "content")
+        if any(not isinstance(m, dict) or m.get(role) not in ("system", "user", "assistant", "tool")
+               or not isinstance(m.get(content), str) for m in conversation):
+            fail("PUBLIC_INTAKE_ROW_INVALID")
+        user_index = next((i for i, m in enumerate(conversation) if m[role] == "user"), None)
+        if user_index is None or any(m[role] != "system" for m in conversation[:user_index]):
+            fail("PUBLIC_INTAKE_ROW_INVALID")
+        if not any(m[role] == "assistant" for m in conversation[user_index + 1:]):
+            fail("PUBLIC_INTAKE_ROW_INVALID")
+        instruction = text_field(conversation[user_index][content])
+        system = [m[content] for m in conversation[:user_index]]
+        if dataset == "toolace":
+            system.insert(0, text_field(row.get("system")))
+            family = sha(encoded([row["system"], instruction]))
+        else:
+            family = text_field(row.get("task_id"))
+            system.append(text_field(row.get("question")))
+        context = "\n\n".join(system) or "Conversation planning task."
+        # Later assistant/user/tool turns are not projected into teacher input.
+        # They are preserved for local comparison, not accepted as a new label.
+        reference = conversation[user_index + 1:]
+    identity = sha(encoded([repo, revision, source_sha, source_file, row_index]))
+    return {"id": dataset + "-" + identity,
+            "instruction": instruction, "context": context,
+            "reference_solution": reference,
+            "source_urls": [url], "license": license_id,
+            "provenance": "public_original_projection",
+            "verification_status": "candidate_original_unverified",
+            "source_locator": {"repo": repo, "revision": revision,
+                               "file": source_file, "file_sha256": source_sha,
+                               "row_index": row_index, "family_hint": family,
+                               "source_row_sha256": sha(encoded(row)), "split": "train"},
+            "curriculum_hint": {"qwen35": qwen, "coder": coder}}
+
+def prepare(source, out, *, dataset, revision, expected_sha, start=0, limit=100):
+    """Create an immutable, bounded v2 manifest; registration stays with KB."""
+    if dataset not in SOURCES or not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{40}", revision):
+        fail("PUBLIC_INTAKE_SOURCE_REVISION_INVALID")
+    if not isinstance(expected_sha, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha):
+        fail("PUBLIC_INTAKE_SOURCE_HASH_INVALID")
+    if type(start) is not int or start < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+        fail("PUBLIC_INTAKE_RANGE_INVALID")
+    source, out = Path(source), Path(out)
+    if source.is_symlink() or not source.is_file() or source.stat().st_size == 0 or file_sha(source) != expected_sha:
+        fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
+    rows = []
+    size = 0
+    for index, row in enumerate(islice(read_rows(source), start, start + limit), start):
+        line = encoded(project(dataset, row, source_sha=expected_sha, revision=revision,
+                               source_file=source.name, row_index=index)) + b"\n"
+        if size + len(line) > 16 * 1024 * 1024:
+            fail("PUBLIC_INTAKE_BATCH_LIMIT")
+        rows.append(line)
+        size += len(line)
+    if not rows:
+        fail("PUBLIC_INTAKE_EMPTY_RANGE")
+    if file_sha(source) != expected_sha:
+        fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+    repo, license_id, _, _ = SOURCES[dataset]
+    url = f"https://huggingface.co/datasets/{repo}/tree/{revision}"
+    source_id = "public-" + dataset
+    origin = encoded({"source_id": source_id, "url": url, "license": license_id,
+                      "repo": repo, "version": revision,
+                      "provenance": "public_dataset_card_claim",
+                      "verification": "source_claim_not_rights_grant"}) + b"\n"
+    members = {"train.jsonl": (b"".join(rows), "training_sft", len(rows)),
+               "sources.jsonl": (origin, "sources", 1)}
+    version_seed = sha(encoded([dataset, revision, expected_sha, source.name, start, len(rows)]))
+    version = "1.20261202." + str(int(version_seed[:24], 16))
+    descriptors = {name: {"role": role, "source_id": source_id, "sha256": sha(raw),
+                          "bytes": len(raw), "count": count, "lineage_sha256": [expected_sha]}
+                   for name, (raw, role, count) in members.items()}
+    manifest = encoded({"schema": GENERIC_SCHEMA, "version": version, "files": descriptors})
+    # A repeat may reuse only identical files. Never silently replace a partial
+    # or conflicting output directory, or touch the original input file.
+    target = out / version
+    if target.exists():
+        if target.is_symlink() or not target.is_dir() or set(p.name for p in target.iterdir()) != set(members) | {"manifest.json"}:
+            fail("PUBLIC_INTAKE_OUTPUT_CONFLICT")
+        for name, (raw, _, _) in members.items():
+            p = target / name
+            if p.is_symlink() or not p.is_file() or p.read_bytes() != raw:
+                fail("PUBLIC_INTAKE_OUTPUT_CONFLICT")
+        p = target / "manifest.json"
+        if p.is_symlink() or not p.is_file() or p.read_bytes() != manifest:
+            fail("PUBLIC_INTAKE_OUTPUT_CONFLICT")
+    else:
+        target.mkdir(parents=True, exist_ok=False)
+        for name, (raw, _, _) in members.items():
+            with (target / name).open("xb") as stream:
+                stream.write(raw)
+        with (target / "manifest.json").open("xb") as stream:
+            stream.write(manifest)
+    return {"manifest": str(target / "manifest.json"), "manifest_sha256": sha(manifest),
+            "version": version, "rows": len(rows), "next_index": start + len(rows),
+            "source_sha256": expected_sha, "candidate_only": True}
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--dataset", required=True, choices=sorted(SOURCES))
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--start", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=100)
+    a = parser.parse_args()
+    print(json.dumps(prepare(a.source, a.out, dataset=a.dataset, revision=a.revision,
+                             expected_sha=a.sha256, start=a.start, limit=a.limit)))

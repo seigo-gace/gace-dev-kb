@@ -1,0 +1,77 @@
+"""Public source schema projections and existing candidate-store integration."""
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+import learning_asset_public_intake as public
+import learning_asset_store as store
+from learning_asset_contract import LearningAssetContractError
+
+class PublicIntakeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        (self.root / "data").mkdir()
+        self.src = self.root / "source.json"
+        self.out = self.root / "inbox"
+        self.rev = "a" * 40
+
+    def prepare(self, dataset, rows, **kw):
+        self.src.write_text(json.dumps(rows), encoding="utf-8")
+        return public.prepare(self.src, self.out, dataset=dataset, revision=self.rev,
+                              expected_sha=public.file_sha(self.src), **kw)
+
+    def test_toolace_preserves_reference_but_does_not_project_it(self):
+        raw = [{"system": "Available tools: get_status",
+                "conversations": [{"from": "user", "value": "Check service status."},
+                                  {"from": "assistant", "value": "get_status(service='fixture')"},
+                                  {"from": "tool", "value": "fixture result"},
+                                  {"from": "assistant", "value": "Fixture service is operational."}]}]
+        a = self.prepare("toolace", raw)
+        self.assertEqual(a, self.prepare("toolace", raw))
+        receipt = store.register_original_manifest(self.root, pathlib.Path(a["manifest"]), a["manifest_sha256"])
+        self.assertEqual(receipt["status"], "REGISTERED")
+        p = pathlib.Path(a["manifest"]).parent / "train.jsonl"
+        row = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(row["reference_solution"], raw[0]["conversations"][1:])
+        self.assertEqual(row["source_locator"]["file_sha256"], public.file_sha(self.src))
+        aid = "original-v" + a["version"] + ":" + row["id"]
+        review = store.get_original_review_batch(self.root, [aid])[0]
+        self.assertEqual(review["review_input"]["instruction"], "Check service status.")
+        self.assertEqual(review["review_input"]["context"], raw[0]["system"])
+        self.assertNotIn("fixture result", json.dumps(review))
+        self.assertFalse(review["execution_authorized"])
+        evidence = store.read_original_rights_evidence_batch(
+            self.root, [aid], purpose="local_learning", target_model="Qwen/Qwen3.5-4B")
+        self.assertTrue(evidence["entries"][0]["source_claims_complete"])
+        self.assertFalse(evidence["execution_authorized"])
+
+    def test_owl_schema_and_context_compaction(self):
+        owl = [{"task_id": "fixture-1", "question": "Find the source.",
+                "conversations": [{"role": "system", "content": "Planner"},
+                                  {"role": "user", "content": "Make a plan"},
+                                  {"role": "assistant", "content": "Use worker one"}]}]
+        a = self.prepare("owl-sft", owl)
+        row = json.loads((pathlib.Path(a["manifest"]).parent / "train.jsonl").read_text())
+        self.assertEqual(row["source_locator"]["family_hint"], "fixture-1")
+        self.assertNotIn("Use worker one", row["context"])
+        compaction = [{"query": "Fix the service", "code_context": "line one\nline two",
+                       "line_labels": ["KEEP", "DROP"], "compacted_context": "line one"}]
+        b = self.prepare("context-compaction", compaction)
+        row = json.loads((pathlib.Path(b["manifest"]).parent / "train.jsonl").read_text())
+        self.assertEqual(row["context"], compaction[0]["code_context"])
+        self.assertEqual(row["reference_solution"]["line_labels"], ["KEEP", "DROP"])
+
+    def test_bad_hash_and_unsupported_schema(self):
+        self.src.write_text("[]")
+        with self.assertRaisesRegex(LearningAssetContractError, "SOURCE_HASH_MISMATCH"):
+            public.prepare(self.src, self.out, dataset="toolace", revision=self.rev, expected_sha="0"*64)
+        with self.assertRaisesRegex(LearningAssetContractError, "ROW_INVALID"):
+            self.prepare("toolace", [{"system": "fixture"}])
+        self.assertFalse(self.out.exists())
+
+if __name__ == "__main__":
+    unittest.main()
