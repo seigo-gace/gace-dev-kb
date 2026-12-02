@@ -139,7 +139,7 @@ class PublicIntakeTests(unittest.TestCase):
         source.parent.mkdir()
         fixture={"seq_id":1,"instruction":"Implement a bounded sum","output":"Reference explanation",
                  "code":"def bounded_sum(a,b): return a+b","entry_point":"bounded_sum",
-                 "testcase":["assert bounded_sum(1,2)==3"]}
+                 "testcase":["assert bounded_sum(1,2)==3",""," \n"]}
         parquet.write_table(pa.Table.from_pylist([fixture]),source)
         source_sha=public.file_sha(source)
         args=dict(dataset="opencoder-stage2",revision=self.rev,expected_sha=source_sha,
@@ -162,9 +162,11 @@ class PublicIntakeTests(unittest.TestCase):
                      "evol_instruct/train-00000-of-00001.parquet"):
             with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_TRAIN_PATH_INVALID"):
                 public.prepare(source,self.out,**{**args,"source_file":name})
-        with self.assertRaisesRegex(LearningAssetContractError,"ROW_INVALID"):
-            public.project("opencoder-stage2",{**fixture,"testcase":[]},
-                           source_sha=source_sha,revision=self.rev,source_file=args["source_file"],row_index=0)
+        for invalid in ([], [""], [" ", "\n"], [1, "assert True"], "assert True", None):
+            with self.subTest(testcase=invalid):
+                with self.assertRaisesRegex(LearningAssetContractError,"ROW_INVALID"):
+                    public.project("opencoder-stage2",{**fixture,"testcase":invalid},
+                                   source_sha=source_sha,revision=self.rev,source_file=args["source_file"],row_index=0)
 
     def test_byte_bounded_batch_resumes_without_skipping_rows(self):
         rows = [{"system": "Fixture system", "conversations": [

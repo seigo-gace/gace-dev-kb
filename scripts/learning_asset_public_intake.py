@@ -99,8 +99,12 @@ def project(dataset, row, *, source_sha, revision, source_file, row_index):
         code=text_field(row.get("code"))
         entry_point=text_field(row.get("entry_point"))
         tests=row.get("testcase")
+        # The pinned educational source contains blank string entries among
+        # real tests. Preserve its exact list; only reject missing/all-blank
+        # tests or non-string entries. Candidate status does not certify tests.
         if (not isinstance(tests,list) or not tests
-                or any(not isinstance(x,str) or not x.strip() for x in tests)):
+                or any(not isinstance(x,str) for x in tests)
+                or not any(x.strip() for x in tests)):
             fail("PUBLIC_INTAKE_ROW_INVALID")
         context="Solve the supplied programming exercise. Provide a complete implementation and explain its verification conditions."
         reference={"output":output,"code":code,"entry_point":entry_point,"testcase":tests}
