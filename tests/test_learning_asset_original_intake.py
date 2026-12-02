@@ -8,6 +8,7 @@ import zipfile
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"scripts"))
 import learning_asset_original_intake as intake
+import learning_asset_store as store
 from learning_asset_contract import LearningAssetContractError
 
 class OriginalIntakeTests(unittest.TestCase):
@@ -24,6 +25,18 @@ class OriginalIntakeTests(unittest.TestCase):
             manifest,records=intake.inspect(raw,intake.sha(raw))
         self.assertEqual(len(records),4)
         self.assertEqual(manifest["counts"]["evaluation"],1)
+    def test_recognized_original_validator_keyerror_is_not_reparsed(self):
+        raw=intake.build(self.originals)
+        with patch.object(intake,"inspect",side_effect=KeyError("fixture_missing_field")), patch.object(store,"_inspect_audited_bundle") as legacy:
+            with self.assertRaises(KeyError) as failure:
+                store.inspect_bundle(raw,intake.sha(raw))
+            self.assertEqual(failure.exception.args,("fixture_missing_field",))
+            legacy.assert_not_called()
+
+    def test_recognized_original_validates_with_existing_store_entry(self):
+        raw=intake.build(self.originals)
+        self.assertEqual(store.inspect_bundle(raw,intake.sha(raw)),intake.inspect(raw,intake.sha(raw)))
+
     def test_manifest_tamper_rejected_even_with_matching_archive_hash(self):
         raw=intake.build(self.originals)
         out=io.BytesIO()

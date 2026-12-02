@@ -202,9 +202,17 @@ def inspect_bundle(raw, expected_sha, *, on_train_row=None, on_family_prompt=Non
                 if i.file_size <= 1024*1024:
                     manifest=_json(z.read(i))
                     if isinstance(manifest,dict) and manifest.get("schema") in (SCHEMA,GENERIC_SCHEMA):
-                        return inspect(raw,expected_sha.lower(),on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints,on_source_evidence=on_source_evidence)
+                        original_schema = True
+                    else:
+                        original_schema = False
+                else:
+                    original_schema = False
         except (zipfile.BadZipFile,KeyError):
-            pass
+            original_schema = False
+        # Once identified, an original bundle must use its own validator.
+        # Never reinterpret a validator or evidence-callback failure as legacy.
+        if original_schema:
+            return inspect(raw,expected_sha.lower(),on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints,on_source_evidence=on_source_evidence)
     return _inspect_audited_bundle(raw,expected_sha,on_train_row=on_train_row,on_family_prompt=on_family_prompt,on_dev_fingerprints=on_dev_fingerprints)
 
 
