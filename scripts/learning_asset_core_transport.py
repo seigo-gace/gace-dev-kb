@@ -274,9 +274,6 @@ class CoreSession:
         if read_frame(source, allow_eof=True) != {"schema": SCHEMA, "state": "READY"}:
             fail("LEARNING_CORE_SESSION_NOT_READY")
         print(json.dumps({"event":"KB_SESSION_READY"},sort_keys=True),file=sys.stderr,flush=True)
-        # Retain only the immediately preceding bounded denial in this session.
-        # Ordinary v1 replies stay unchanged, including for older Core peers.
-        last_denial = None
         while True:
             request = read_frame(source, allow_eof=True)
             if request is None:
@@ -285,15 +282,6 @@ class CoreSession:
             if (set(request) != {"schema", "id", "op", "args"} or request.get("schema") != SCHEMA
                     or not isinstance(ident, str) or not re.fullmatch("[a-f0-9]{32}", ident)):
                 fail("LEARNING_CORE_REQUEST_INVALID")
-            if request["op"] == "probe" and request["args"] != []:
-                args = request["args"]
-                match = (isinstance(args,list) and len(args)==1 and last_denial is not None
-                         and args[0]==last_denial["request_id"])
-                result = last_denial if match else None
-                last_denial = None
-                write_frame(sink, {"schema":SCHEMA,"id":ident,"ok":True,"result":result})
-                continue
-            last_denial = None
             used = False
             def normalize(rows, model):
                 nonlocal used
@@ -319,15 +307,6 @@ class CoreSession:
                 code=str(exc) if isinstance(exc, LearningAssetContractError) else type(exc).__name__
                 if not re.fullmatch(r"[A-Za-z0-9_]{1,100}",code):code="OWNER_DENIED"
                 print(json.dumps({"event":"KB_OWNER_DENIED","operation":request["op"],"code":code},sort_keys=True),file=sys.stderr,flush=True)
-                category = None
-                if isinstance(exc, LearningAssetContractError):
-                    if request["op"]=="read_teacher_case_input" and code in (
-                            "LEARNING_TEACHER_TRANSMISSION_RIGHT_NOT_FOUND","LEARNING_RIGHTS_RECEIPT_DENIED"):
-                        category = "CASE_RIGHT_UNAVAILABLE"
-                    elif request["op"] in ("read_consumed_student_practice","read_selected_student_practice") and code=="LEARNING_PRACTICE_NO_AUTHORIZED_CASES":
-                        category = "NO_AUTHORIZED_CASES"
-                if category is not None:
-                    last_denial = {"request_id":ident,"operation":request["op"],"category":category}
                 reply = {"schema": SCHEMA, "id": ident, "ok": False, "error": "OWNER_DENIED"}
             finally:
                 self.normalizer = None

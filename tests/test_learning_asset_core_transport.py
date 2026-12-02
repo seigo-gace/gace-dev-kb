@@ -374,43 +374,5 @@ class CoreTransportTests(unittest.TestCase):
         self.assertTrue(transport.read_frame(sink)["ok"])
         self.assertEqual(transport.read_frame(sink)["error"],"OWNER_DENIED")
 
-    def test_teacher_denial_probe_is_exact_bounded_and_legacy_compatible(self):
-        session=transport.CoreSession(pathlib.Path("."))
-        count=[]
-        def deny(*args):
-            count.append(args)
-            raise LearningAssetContractError("LEARNING_TEACHER_TRANSMISSION_RIGHT_NOT_FOUND")
-        def broken(*args):
-            raise ValueError("private fixture text")
-        session.readers={"read_teacher_case_input":deny,"read_selected_student_practice":broken}
-        source=io.BytesIO()
-        transport.write_frame(source,{"schema":transport.SCHEMA,"state":"READY"})
-        cases=[
-            ("read_teacher_case_input",["m","a","h"],"1"*32),
-            ("probe",["1"*32],"2"*32),
-            ("probe",["1"*32],"3"*32),
-            ("read_teacher_case_input",["m","a","h"],"4"*32),
-            ("probe",["wrong"],"5"*32),
-            ("probe",["4"*32],"6"*32),
-            ("read_selected_student_practice",["m","v","h"],"7"*32),
-            ("probe",["7"*32],"8"*32),
-            ("probe",[],"9"*32),
-        ]
-        for op,args,ident in cases:
-            transport.write_frame(source,{"schema":transport.SCHEMA,"id":ident,"op":op,"args":args})
-        source.seek(0);sink=io.BytesIO()
-        session.serve(source,sink)
-        sink.seek(0)
-        replies=[transport.read_frame(sink) for _ in cases]
-        self.assertEqual(replies[0]["error"],"OWNER_DENIED")
-        self.assertEqual(replies[1]["result"],{"request_id":"1"*32,"operation":"read_teacher_case_input",
-                                               "category":"CASE_RIGHT_UNAVAILABLE"})
-        for i in (2,4,5,7):self.assertIsNone(replies[i]["result"])
-        self.assertEqual(replies[3]["error"],"OWNER_DENIED")
-        self.assertEqual(replies[6]["error"],"OWNER_DENIED")
-        self.assertEqual(len(count),2)
-        self.assertEqual(set(replies[8]["result"]),{"schema","state","operations"})
-        self.assertNotIn(b"private fixture text",sink.getvalue())
-
 
 if __name__=="__main__":unittest.main()
