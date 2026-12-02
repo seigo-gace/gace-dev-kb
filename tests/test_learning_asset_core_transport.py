@@ -348,6 +348,15 @@ class CoreTransportTests(unittest.TestCase):
                 returned2=connected.call("register_teacher_candidate",[packet2])
             self.assertNotEqual(returned2["asset_id"],first["asset_id"])
             self.assertFalse(returned2["training_execution_authorized"])
+            # Formal replay can retain both teacher candidates. Its teaching
+            # view must contain the actual original exercise only.
+            from learning_asset_store import _read_rights_bound_practice
+            ids=[source["asset_id"],first["asset_id"],returned2["asset_id"]]
+            originals,_=_read_rights_bound_practice(root,ids,model,rights,original_exercises_only=True)
+            self.assertEqual(originals,[source])
+            self.assertEqual(len(_read_rights_bound_practice(root,ids,model,rights)[0]),3)
+            self.assertIsNotNone(get_candidate(root,first["asset_id"]))
+            self.assertIsNotNone(get_candidate(root,returned2["asset_id"]))
             wrong2=hashed({**{k:v for k,v in revision2.items() if k!="result_digest"},
                            "binding":{**rev2,"recoach":{**lineage,"feedback_digest":"0"*64}}},"result_digest")
             with self.assertRaisesRegex(LearningAssetContractError,"TRAJECTORY_BINDING"):

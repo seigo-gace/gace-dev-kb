@@ -1468,7 +1468,7 @@ def read_next_formal_replay(root: Path, *, target_model, parent_version, parent_
         return {**request,"parent_version":parent_version,"parent_consumption_digest":parent_consumption_digest}
 
 
-def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=None,*,allow_partial=False):
+def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=None,*,allow_partial=False,original_exercises_only=False):
     import time
     from learning_asset_contract import validate_rights_readback_shape
     checked=[]
@@ -1479,6 +1479,17 @@ def _read_rights_bound_practice(root,ids,target_model,read_rights,identities=Non
         if identities is not None and identity not in identities:
             fail("LEARNING_PRACTICE_SOURCE_CHANGED")
         observed.append(identity)
+        if original_exercises_only:
+            # A returned teacher trajectory is already a training candidate,
+            # not another original exercise. Keep it in formal replay, but
+            # do not turn it into a new paid teaching case.
+            trajectory=stored.get("local_review_only",{}).get("teacher_output")
+            if isinstance(trajectory,dict) and set(trajectory)=={"packet_json","verification_json"}:
+                packet=_json(trajectory["packet_json"].encode())
+                proof=_json(trajectory["verification_json"].encode())
+                _validate_case_teacher_packet(packet)
+                _validate_case_teacher_verification(packet,proof)
+                return None
         review=_project_original_review(stored,aid)
         binding=rights_readback_binding(record,purpose="local_learning",target_model=target_model)
         try:
@@ -1598,7 +1609,8 @@ def read_selected_student_practice(root: Path, *, target_model, dataset_version,
             fail("LEARNING_PRACTICE_SELECTION_MISMATCH")
         return [aid for aid in ids if aid not in old["asset_ids"]]
     selected_ids=new_ids()
-    reviews,rights_digest=_read_rights_bound_practice(root,selected_ids,target_model,read_rights,allow_partial=allow_partial)
+    reviews,rights_digest=_read_rights_bound_practice(root,selected_ids,target_model,read_rights,
+        allow_partial=allow_partial,original_exercises_only=allow_partial)
     if _json(_dump(read_selection(request)).encode())!=selection or new_ids()!=selected_ids:
         fail("LEARNING_PRACTICE_SELECTION_CHANGED")
     body={"schema":"gace.kb.student-practice/v2","scope":"PRE_TRAINING_SELECTED","dataset_version":dataset_version,
