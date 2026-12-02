@@ -10,6 +10,19 @@ from learning_asset_contract import LearningAssetContractError
 
 
 class CoreTransportTests(unittest.TestCase):
+    def test_direct_teacher_owner_does_not_require_legacy_coverage_callback(self):
+        source=b"def read_selection(*a): return None\ndef read_rights(*a): return None\ndef read_verified_row(*a): return None\ndef read_independent_dev(*a): return None\n"
+        with patch.object(transport,"pinned_source",return_value=(pathlib.Path("authority.py"),source)):
+            readers=transport.load_authority(pathlib.Path("."),"a"*64)
+            self.assertNotIn("read_coverage_decision",readers)
+            session=transport.CoreSession(pathlib.Path("."),readers,teacher_only=True)
+            self.assertIn("read_teacher_case_input",session.call("probe",[])["operations"])
+            with self.assertRaisesRegex(LearningAssetContractError,"LEARNING_AUTO_COVERAGE_OWNER_REQUIRED"):
+                session.call("read_auto_coverage",["b"*64])
+        with patch.object(transport,"pinned_source",return_value=(pathlib.Path("."),b"def read_selection(*a): return None\n")):
+            with self.assertRaisesRegex(LearningAssetContractError,"LEARNING_FORMAL_OWNER_NOT_CONNECTED"):
+                transport.load_authority(pathlib.Path("."),"a"*64)
+
     def test_unconfigured_peer_only_reports_status(self):
         session=transport.CoreSession(pathlib.Path("."))
         self.assertEqual(session.call("probe",[])["operations"],[])

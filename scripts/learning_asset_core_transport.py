@@ -37,7 +37,7 @@ OPS = {
     "evaluate_case_teacher_candidate": 1,
 }
 CALLBACKS = ("read_selection", "read_rights", "read_verified_row",
-             "read_independent_dev", "read_coverage_decision")
+             "read_independent_dev")
 
 
 def read_frame(stream, *, allow_eof=False):
@@ -102,6 +102,10 @@ def load_authority(root, expected):
             return result
         return read
     readers={name: pinned(name) for name in CALLBACKS}
+    # Direct teaching does not depend on the legacy AUTO coverage callback.
+    # The coverage operation itself still rejects without its real owner.
+    if hasattr(module,"read_coverage_decision"):
+        readers["read_coverage_decision"]=pinned("read_coverage_decision")
     if hasattr(module,"read_replay_queue"):
         readers["read_replay_queue"]=pinned("read_replay_queue")
     if hasattr(module,"read_case_verification"):
