@@ -252,6 +252,46 @@ def prepare(source, out, *, dataset, revision, expected_sha, source_file=None, s
             "version": version, "rows": len(rows), "next_index": start + len(rows),
             "source_sha256": expected_sha, "candidate_only": True}
 
+def register_range(source, out, kb_root, *, dataset, revision, expected_sha,
+                   source_file=None, start=0, stop, batch_limit=1000):
+    """Register an exact bounded source range using the existing candidate store.
+
+    Do not declare completion if preparation, registration or readback fails.
+    A rerun of the same range reuses deterministic manifests and store receipts.
+    No rights, evaluation, training or original-file changes are performed.
+    """
+    if (type(start) is not int or type(stop) is not int or
+            type(batch_limit) is not int or not 0 <= start < stop or
+            not 1 <= batch_limit <= 1000):
+        fail("PUBLIC_INTAKE_RANGE_INVALID")
+    from learning_asset_store import register_original_manifest
+    cursor = start
+    batches = []
+    while cursor < stop:
+        batch = prepare(source, out, dataset=dataset, revision=revision,
+                        expected_sha=expected_sha, source_file=source_file,
+                        start=cursor, limit=min(batch_limit, stop-cursor))
+        rows = batch["rows"]
+        next_index = batch["next_index"]
+        if (type(rows) is not int or not 0 < rows <= min(batch_limit, stop-cursor) or
+                type(next_index) is not int or next_index != cursor + rows or
+                batch.get("source_sha256") != expected_sha or batch.get("candidate_only") is not True):
+            fail("PUBLIC_INTAKE_PREPARE_READBACK_MISMATCH")
+        receipt = register_original_manifest(Path(kb_root), Path(batch["manifest"]), batch["manifest_sha256"])
+        proof = receipt.get("registration_receipt") or {}
+        if (receipt.get("status") not in ("REGISTERED", "ALREADY_REGISTERED") or
+                receipt.get("dataset_version") != batch["version"] or
+                receipt.get("records") != rows or receipt.get("verification_state") != "candidate" or
+                proof.get("dataset_version") != batch["version"] or proof.get("asset_count") != rows or
+                proof.get("authority") != "CANDIDATE_STORAGE_ONLY"):
+            fail("PUBLIC_INTAKE_REGISTRATION_READBACK_MISMATCH")
+        batches.append({"version": batch["version"], "rows": rows, "next_index": next_index,
+                        "status": receipt["status"], "receipt_sha256": proof["receipt_sha256"]})
+        cursor = next_index
+    return {"dataset": dataset, "revision": revision, "source_sha256": expected_sha,
+            "start": start, "next_index": cursor, "rows": cursor-start,
+            "range_complete": True, "candidate_only": True, "batches": batches}
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
@@ -262,6 +302,13 @@ if __name__ == "__main__":
     parser.add_argument("--source-file", help="Exact training file path within the pinned source repository")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--limit", type=int, default=100)
+    parser.add_argument("--kb-root", type=Path, help="Register an exact range using the existing candidate store")
+    parser.add_argument("--stop", type=int, help="Exclusive original source row index for registration")
     a = parser.parse_args()
-    print(json.dumps(prepare(a.source, a.out, dataset=a.dataset, revision=a.revision,
-                             expected_sha=a.sha256, source_file=a.source_file, start=a.start, limit=a.limit)))
+    if (a.kb_root is None) != (a.stop is None):
+        parser.error("--kb-root and --stop must be provided together")
+    args = dict(dataset=a.dataset, revision=a.revision, expected_sha=a.sha256,
+                source_file=a.source_file, start=a.start)
+    result = (prepare(a.source, a.out, limit=a.limit, **args) if a.kb_root is None else
+              register_range(a.source, a.out, a.kb_root, stop=a.stop, batch_limit=a.limit, **args))
+    print(json.dumps(result))

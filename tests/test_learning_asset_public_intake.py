@@ -237,5 +237,48 @@ class PublicIntakeTests(unittest.TestCase):
             self.prepare("toolace", [{"system": "fixture"}])
         self.assertFalse(self.out.exists())
 
+    def test_exact_range_registration_and_repeat(self):
+        rows = [{"system": "Fixture", "conversations": [
+            {"from": "user", "value": f"Task {i}"},
+            {"from": "assistant", "value": "Reference"}]} for i in range(5)]
+        self.src.write_text(json.dumps(rows), encoding="utf-8")
+        digest = public.file_sha(self.src)
+        args = dict(dataset="toolace", revision=self.rev, expected_sha=digest,
+                    start=0, stop=5, batch_limit=2)
+        first = public.register_range(self.src, self.out, self.root, **args)
+        self.assertEqual((first["rows"], first["next_index"], first["range_complete"]), (5, 5, True))
+        self.assertEqual([b["rows"] for b in first["batches"]], [2, 2, 1])
+        self.assertTrue(all(b["status"] == "REGISTERED" for b in first["batches"]))
+        again = public.register_range(self.src, self.out, self.root, **args)
+        self.assertTrue(all(b["status"] == "ALREADY_REGISTERED" for b in again["batches"]))
+        self.assertEqual([b["receipt_sha256"] for b in first["batches"]],
+                         [b["receipt_sha256"] for b in again["batches"]])
+        self.assertEqual(public.file_sha(self.src), digest)
+
+    def test_range_registration_failure_cannot_report_complete(self):
+        rows = [{"system": "Fixture", "conversations": [
+            {"from": "user", "value": f"Task {i}"},
+            {"from": "assistant", "value": "Reference"}]} for i in range(3)]
+        self.src.write_text(json.dumps(rows), encoding="utf-8")
+        args = dict(dataset="toolace", revision=self.rev, expected_sha=public.file_sha(self.src),
+                    stop=3, batch_limit=1)
+        real = store.register_original_manifest
+        calls = []
+        def register(*a):
+            calls.append(a)
+            if len(calls) == 2:
+                raise RuntimeError("fixture storage error")
+            return real(*a)
+        with patch.object(store, "register_original_manifest", side_effect=register):
+            with self.assertRaisesRegex(RuntimeError, "fixture storage error"):
+                public.register_range(self.src, self.out, self.root, **args)
+        self.assertEqual(len(calls), 2)
+        with patch.object(store, "register_original_manifest", return_value={"status": "REGISTERED"}):
+            with self.assertRaisesRegex(LearningAssetContractError, "REGISTRATION_READBACK_MISMATCH"):
+                public.register_range(self.src, self.out, self.root, **args)
+        complete = public.register_range(self.src, self.out, self.root, **args)
+        self.assertEqual([b["status"] for b in complete["batches"]],
+                         ["ALREADY_REGISTERED", "REGISTERED", "REGISTERED"])
+
 if __name__ == "__main__":
     unittest.main()
