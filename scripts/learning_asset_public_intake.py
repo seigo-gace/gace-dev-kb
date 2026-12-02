@@ -40,7 +40,7 @@ def text_field(value):
         fail("PUBLIC_INTAKE_ROW_INVALID")
     return value
 
-def read_rows(path):
+def read_rows(path, *, start=0):
     suffix = path.suffix.lower()
     if suffix == ".parquet":
         try:
@@ -48,8 +48,23 @@ def read_rows(path):
         except ImportError as exc:
             raise LearningAssetContractError("PUBLIC_INTAKE_PARQUET_READER_MISSING") from exc
         with parquet.ParquetFile(path) as reader:
-            for batch in reader.iter_batches(batch_size=128):
-                yield from batch.to_pylist()
+            # Skip complete row groups by their original row counts. Only
+            # decode the first partial group and later groups; identity uses
+            # the absolute source row index, not the decoded row count.
+            remaining = start
+            first_group = 0
+            while first_group < reader.num_row_groups:
+                count = reader.metadata.row_group(first_group).num_rows
+                if remaining < count:
+                    break
+                remaining -= count
+                first_group += 1
+            if first_group == reader.num_row_groups:
+                return
+            groups = list(range(first_group, reader.num_row_groups))
+            rows = (row for batch in reader.iter_batches(batch_size=128, row_groups=groups)
+                    for row in batch.to_pylist())
+            yield from islice(rows, remaining, None)
     elif suffix == ".json":
         # The original ToolACE JSON array is about 37 MB. Larger sources
         # must use a bounded streaming reader rather than an unbounded load.
@@ -58,13 +73,15 @@ def read_rows(path):
         value = parse(path.read_bytes())
         if not isinstance(value, list):
             fail("PUBLIC_INTAKE_JSON_ARRAY_REQUIRED")
-        yield from value
+        yield from islice(value, start, None)
     elif suffix == ".jsonl":
         with path.open("rb") as stream:
-            for line in stream:
+            for index, line in enumerate(stream):
                 if not line.strip():
                     fail("PUBLIC_INTAKE_ROW_INVALID")
-                yield parse(line)
+                row = parse(line)
+                if index >= start:
+                    yield row
     else:
         fail("PUBLIC_INTAKE_FORMAT_UNSUPPORTED")
 
@@ -163,7 +180,7 @@ def prepare(source, out, *, dataset, revision, expected_sha, source_file=None, s
         fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
     rows = []
     size = 0
-    for index, row in enumerate(islice(read_rows(source), start, start + limit), start):
+    for index, row in enumerate(islice(read_rows(source, start=start), limit), start):
         line = encoded(project(dataset, row, source_sha=expected_sha, revision=revision,
                                source_file=source_file, row_index=index)) + b"\n"
         if size + len(line) > MAX_BATCH_BYTES:

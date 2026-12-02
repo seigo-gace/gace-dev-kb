@@ -115,6 +115,23 @@ class PublicIntakeTests(unittest.TestCase):
                     self.assertEqual(receipt["status"], "REGISTERED")
                 self.assertEqual(public.file_sha(source), digest)
 
+    def test_parquet_resume_skips_complete_row_groups(self):
+        import pyarrow as pa
+        import pyarrow.parquet as parquet
+        source = self.root / "resume.parquet"
+        rows = [{"number": i} for i in range(9)]
+        parquet.write_table(pa.Table.from_pylist(rows), source, row_group_size=2)
+        reader = parquet.ParquetFile(source)
+        with patch.object(parquet, "ParquetFile", return_value=reader), \
+             patch.object(reader, "iter_batches", wraps=reader.iter_batches) as batches:
+            self.assertEqual(list(public.read_rows(source, start=5)), rows[5:])
+            self.assertEqual(batches.call_args.kwargs["row_groups"], [2, 3, 4])
+        reader = parquet.ParquetFile(source)
+        with patch.object(parquet, "ParquetFile", return_value=reader), \
+             patch.object(reader, "iter_batches", wraps=reader.iter_batches) as batches:
+            self.assertEqual(list(public.read_rows(source, start=9)), [])
+            batches.assert_not_called()
+
     def test_opencoder_educational_candidates_preserve_reference_and_train_scope(self):
         import pyarrow as pa
         import pyarrow.parquet as parquet
