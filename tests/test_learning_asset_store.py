@@ -250,6 +250,41 @@ raise SystemExit(store.main())
                 self.put(bundle())
             self.assertEqual(list(pathlib.Path(outside).iterdir()),[])
 
+
+class DirectTeacherProjectionTests(unittest.TestCase):
+    def test_direct_answer_is_the_only_supervised_target_for_sft_and_recovery(self):
+        d=store._case_teacher_digest
+        for kind,record_kind in (("sft","NATURAL_DIALOGUE"),("recovery","RECOVERY")):
+            source={"schema":"gace.kb.original-candidate-review-input.v1","asset_id":"original:fixture",
+                "case_id":"fixture","kind":kind,"review_input":{"instruction":"Repair the cause","context":"fixture"},
+                "authority":"CANDIDATE_REVIEW_ONLY","execution_authorized":False}
+            source["review_sha256"]=d(source)
+            b={k:source[k] for k in ("asset_id","case_id","review_sha256")}
+            b["target_model"]="Qwen/Qwen3.5-4B"
+            req="a"*64
+            effect="case-teacher-direct-"+d(["direct-teacher-v1",b,req])
+            answer={"schema":"gace.ai-core.direct-teacher-answer/v1","binding":{**b,
+                "case_teacher_effect_id":effect,"request_digest":req,"teacher_receipt_digest":"b"*64},
+                "answer":"Exact teacher solution","finish_reason":"stop","data_class":"LOCAL_ONLY",
+                "quality_status":"NOT_INDEPENDENTLY_VERIFIED","training_execution_authorized":False}
+            answer["result_digest"]=d(answer)
+            packet={"schema":"gace.dq.teacher-candidate-return/v3","source":source,"teacher_answer":answer,
+                "data_class":"LOCAL_ONLY","training_execution_authorized":False,"external_transmission_authorized":False}
+            packet["candidate_digest"]=d(packet)
+            proof={"schema":"gace.kb.case-teacher-verification/v1","candidate_digest":packet["candidate_digest"],
+                "source_review_sha256":source["review_sha256"],"revision_result_digest":answer["result_digest"],
+                "owner_id":"independent-reviewer","method":"INDEPENDENT_EVALUATION","test_digest":"c"*64,
+                "evidence_sha256":"d"*64,"decision":"PASS"}
+            proof["receipt_sha256"]=d(proof)
+            messages,targets=store.project_case_teacher_messages(packet,proof,record_kind,"Solve the problem")
+            self.assertEqual(len(messages),3)
+            self.assertEqual(targets,[2])
+            self.assertEqual(messages[2],{"role":"assistant","content":answer["answer"]})
+            bad={**proof,"decision":"FAIL"}
+            bad["receipt_sha256"]=d({k:v for k,v in bad.items() if k!="receipt_sha256"})
+            with self.assertRaises(LearningAssetContractError):
+                store.project_case_teacher_messages(packet,bad,record_kind,"Solve the problem")
+
 if __name__=='__main__':
     unittest.main()
 
