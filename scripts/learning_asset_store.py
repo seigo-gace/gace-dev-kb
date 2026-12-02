@@ -792,7 +792,12 @@ def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric):
         source,model=_validate_case_teacher_packet(packet)
         reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
         if reviews!=[source]:fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
-    rubric=_json(_dump(read_case_rubric(source["review_sha256"])).encode())
+    # An explicit absence from the configured owner is a case-local wait.
+    # Malformed, changed or unconfigured authority remains a hard denial.
+    value=read_case_rubric(source["review_sha256"])
+    if value is None:
+        fail("CASE_EVAL_RUBRIC_NOT_AVAILABLE")
+    rubric=_json(_dump(value).encode())
     fields={"schema","source_review_sha256","owner_id","method","scope","criteria","rubric_digest"}
     if (not isinstance(rubric,dict) or set(rubric)!=fields
             or rubric["schema"]!="gace.kb.case-evaluation-rubric/v1"
@@ -814,6 +819,10 @@ def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric):
                 or not criterion["requirement"].strip() or len(criterion["requirement"].encode())>4000):
             fail("LEARNING_CASE_TEACHER_RUBRIC_INVALID")
         ids.add(criterion["id"])
+    if "exact_answer_sha256" in ids and (
+            len(rubric["criteria"])!=1 or not re.fullmatch(
+                r"canonical-json-sha256:[a-f0-9]{64}",rubric["criteria"][0]["requirement"])):
+        fail("LEARNING_CASE_TEACHER_RUBRIC_INVALID")
     if _json(_dump(read_case_rubric(source["review_sha256"])).encode())!=rubric:
         fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
     return rubric

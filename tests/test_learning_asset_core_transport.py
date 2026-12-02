@@ -129,6 +129,20 @@ class CoreTransportTests(unittest.TestCase):
         self.assertEqual(transport.read_frame(sink)["error"],"CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE")
         self.assertEqual(transport.read_frame(sink)["error"],"OWNER_DENIED")
 
+    def test_explicit_missing_rubric_is_case_local(self):
+        source,sink=io.BytesIO(),io.BytesIO()
+        transport.write_frame(source,{"schema":transport.SCHEMA,"state":"READY"})
+        for op,args in (("read_case_teacher_rubric",[{}]),("evaluate_case_teacher_candidate",[{}]),
+                        ("register_teacher_candidate",[{}]),("read_teacher_case_input",["m","a","d"])):
+            transport.write_frame(source,{"schema":transport.SCHEMA,"id":"a"*32,"op":op,"args":args})
+        source.seek(0)
+        session=transport.CoreSession(pathlib.Path("."))
+        with patch.object(session,"call",side_effect=LearningAssetContractError("CASE_EVAL_RUBRIC_NOT_AVAILABLE")):
+            session.serve(source,sink)
+        sink.seek(0)
+        self.assertEqual([transport.read_frame(sink)["error"] for _ in range(4)],
+                         ["CASE_EVAL_RUBRIC_NOT_AVAILABLE"]*2+["OWNER_DENIED"]*2)
+
     def test_supervisor_reconnects_without_replaying_requests(self):
         from unittest.mock import Mock
         attempts=Mock(side_effect=[LearningAssetContractError("LEARNING_CORE_TRANSPORT_FAILED"),
@@ -306,6 +320,25 @@ class CoreTransportTests(unittest.TestCase):
             source_lookup={"schema":"gace.kb.case-rubric-source/v1","asset_id":source["asset_id"],
                            "target_model":model,"source_review_sha256":source["review_sha256"]}
             self.assertEqual(connected.call("read_case_teacher_rubric",[source_lookup]),rubric)
+            absent=transport.CoreSession(root,{**callbacks,"read_case_rubric":lambda _:None})
+            with self.assertRaisesRegex(LearningAssetContractError,"CASE_EVAL_RUBRIC_NOT_AVAILABLE"):
+                absent.call("read_case_teacher_rubric",[source_lookup])
+            with patch.object(transport,"evaluate_dq_case_candidate") as unused:
+                with self.assertRaisesRegex(LearningAssetContractError,"CASE_EVAL_RUBRIC_NOT_AVAILABLE"):
+                    absent.call("evaluate_case_teacher_candidate",[packet])
+                unused.assert_not_called()
+            exact=hashed({**{k:v for k,v in rubric.items() if k!="rubric_digest"},
+                "criteria":[{"id":"exact_answer_sha256","requirement":"canonical-json-sha256:"+digest("Reference answer")}]},
+                "rubric_digest")
+            exact_session=transport.CoreSession(root,{**callbacks,"read_case_rubric":lambda _:exact})
+            self.assertEqual(exact_session.call("read_case_teacher_rubric",[packet]),exact)
+            for criteria in ([{"id":"exact_answer_sha256","requirement":"not a digest"}],
+                             exact["criteria"]+rubric["criteria"]):
+                malformed=hashed({**{k:v for k,v in rubric.items() if k!="rubric_digest"},
+                    "criteria":criteria},"rubric_digest")
+                with self.assertRaisesRegex(LearningAssetContractError,"RUBRIC_INVALID"):
+                    transport.CoreSession(root,{**callbacks,"read_case_rubric":lambda _:malformed}).call(
+                        "read_case_teacher_rubric",[packet])
             for invalid in ({**source_lookup,"source_review_sha256":"0"*64},
                             {**source_lookup,"training_execution_authorized":True}):
                 with self.assertRaises(LearningAssetContractError):

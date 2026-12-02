@@ -321,9 +321,11 @@ class CoreSession:
                 code=str(exc) if isinstance(exc, LearningAssetContractError) else type(exc).__name__
                 if not re.fullmatch(r"[A-Za-z0-9_]{1,100}",code):code="OWNER_DENIED"
                 print(json.dumps({"event":"KB_OWNER_DENIED","operation":request["op"],"code":code},sort_keys=True),file=sys.stderr,flush=True)
-                busy = (request["op"] == "evaluate_case_teacher_candidate"
-                        and isinstance(exc, LearningAssetContractError)
-                        and code in ("CASE_EVAL_USER_WORK_ACTIVE","CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"))
+                busy = isinstance(exc, LearningAssetContractError) and (
+                    (request["op"] == "evaluate_case_teacher_candidate"
+                     and code in ("CASE_EVAL_USER_WORK_ACTIVE","CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"))
+                    or (request["op"] in ("read_case_teacher_rubric","evaluate_case_teacher_candidate")
+                        and code == "CASE_EVAL_RUBRIC_NOT_AVAILABLE"))
                 reply = {"schema": SCHEMA, "id": ident, "ok": False,
                          "error": code if busy else "OWNER_DENIED"}
             finally:
