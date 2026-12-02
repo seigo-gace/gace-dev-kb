@@ -115,6 +115,28 @@ class PublicIntakeTests(unittest.TestCase):
                     self.assertEqual(receipt["status"], "REGISTERED")
                 self.assertEqual(public.file_sha(source), digest)
 
+    def test_byte_bounded_batch_resumes_without_skipping_rows(self):
+        rows = [{"system": "Fixture system", "conversations": [
+            {"from": "user", "value": f"Task {i}"},
+            {"from": "assistant", "value": "reference " + "x" * 2048}]}
+            for i in range(3)]
+        initial = self.prepare("toolace", rows)
+        initial_rows = (pathlib.Path(initial["manifest"]).parent / "train.jsonl").read_bytes().splitlines(keepends=True)
+        cap = max(map(len, initial_rows))
+        with patch.object(public, "MAX_BATCH_BYTES", cap):
+            batches = [self.prepare("toolace", rows, start=i) for i in range(3)]
+            self.assertEqual([b["next_index"] for b in batches], [1, 2, 3])
+            self.assertEqual([b["rows"] for b in batches], [1, 1, 1])
+            self.assertEqual(batches[0], self.prepare("toolace", rows))
+            for i, batch in enumerate(batches):
+                manifest = pathlib.Path(batch["manifest"])
+                self.assertEqual((manifest.parent / "train.jsonl").read_bytes(), initial_rows[i])
+                receipt = store.register_original_manifest(self.root, manifest, batch["manifest_sha256"])
+                self.assertEqual(receipt["status"], "REGISTERED")
+        with patch.object(public, "MAX_BATCH_BYTES", len(initial_rows[0]) - 1):
+            with self.assertRaisesRegex(LearningAssetContractError, "PUBLIC_INTAKE_BATCH_LIMIT"):
+                self.prepare("toolace", rows)
+
     def test_source_path_never_relabels_eval_as_train(self):
         self.src.write_text("[]")
         with self.assertRaisesRegex(LearningAssetContractError, "SOURCE_TRAIN_PATH_INVALID"):

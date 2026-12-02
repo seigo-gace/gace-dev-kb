@@ -12,6 +12,8 @@ from pathlib import Path
 from learning_asset_original_intake import GENERIC_SCHEMA, parse, sha
 from learning_asset_contract import LearningAssetContractError
 
+MAX_BATCH_BYTES = 16 * 1024 * 1024
+
 SOURCES = {
     "toolace": ("Team-ACE/ToolACE", "apache-2.0", "G1/G5/G7", "C6"),
     "owl-sft": ("camel-ai/OWL-SFT", "apache-2.0", "G1/G3/G5/G6/G7", "C6"),
@@ -143,8 +145,12 @@ def prepare(source, out, *, dataset, revision, expected_sha, source_file=None, s
     for index, row in enumerate(islice(read_rows(source), start, start + limit), start):
         line = encoded(project(dataset, row, source_sha=expected_sha, revision=revision,
                                source_file=source_file, row_index=index)) + b"\n"
-        if size + len(line) > 16 * 1024 * 1024:
-            fail("PUBLIC_INTAKE_BATCH_LIMIT")
+        if size + len(line) > MAX_BATCH_BYTES:
+            if not rows:
+                fail("PUBLIC_INTAKE_BATCH_LIMIT")
+            # Keep the valid prefix; next_index resumes at the unconsumed row.
+            # Never skip an oversized row, change its identity or grant rights.
+            break
         rows.append(line)
         size += len(line)
     if not rows:
