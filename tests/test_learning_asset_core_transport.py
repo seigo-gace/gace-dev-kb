@@ -375,6 +375,15 @@ class CoreTransportTests(unittest.TestCase):
                 independent.return_value=proof
                 with self.assertRaisesRegex(LearningAssetContractError,"RUBRIC_CHANGED"):
                     pinned.call("evaluate_case_teacher_candidate",[packet])
+                # Registration must bind the same configured rubric as evaluation.
+                with self.assertRaisesRegex(LearningAssetContractError,"RUBRIC_CHANGED"):
+                    pinned.call("register_teacher_candidate",[packet])
+                independent.return_value=dq_proof
+                changed_rubric=Mock(side_effect=[rubric,exact])
+                changed=transport.CoreSession(root,{**callbacks,"read_case_rubric":changed_rubric,
+                                                  "read_case_verification":independent})
+                with self.assertRaisesRegex(LearningAssetContractError,"RUBRIC_CHANGED"):
+                    changed.call("register_teacher_candidate",[packet])
                 independent.return_value={"decision":"PASS"}
                 with self.assertRaises(LearningAssetContractError):
                     pinned.call("evaluate_case_teacher_candidate",[packet])
@@ -405,6 +414,10 @@ class CoreTransportTests(unittest.TestCase):
                 returned=connected.call("register_teacher_candidate",[packet])
                 dq.assert_called_once_with(packet,rubric)
             self.assertEqual(returned["verification_receipt_sha256"],dq_proof["receipt_sha256"])
+            # Matching pinned-owner proof is reusable for registration as well.
+            independent.side_effect=None
+            independent.return_value=dq_proof
+            self.assertEqual(pinned.call("register_teacher_candidate",[packet])["status"],"ALREADY_REGISTERED")
             # Same candidate cannot silently change its independent proof.
             with self.assertRaisesRegex(LearningAssetContractError,"VERSION_CONFLICT"):
                 session.call("register_teacher_candidate",[packet])

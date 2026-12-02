@@ -153,7 +153,8 @@ def _read_dq_case_result(packet,rubric,*,mode,runner=subprocess.run):
 def read_dq_case_verification(packet,rubric,*,runner=subprocess.run):
     proof=_read_dq_case_result(packet,rubric,mode="read",runner=runner)
     _validate_case_teacher_verification(packet,proof)
-    if proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]:
+    if (proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]
+            or proof["method"]!=rubric["method"]):
         fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
     return proof
 
@@ -212,7 +213,7 @@ class CoreSession:
                 return json.loads(json.dumps(self.receipt, allow_nan=False))
             callbacks = dict(authority)
             case_verifier=callbacks.pop("read_case_verification",None)
-            configured_case_verifier=case_verifier is not None
+            configured_case_verifier=case_verifier
             rubric_reader=callbacks.pop("read_case_rubric",None)
             callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
@@ -234,7 +235,7 @@ class CoreSession:
                     # Reuse the explicitly configured independent owner. The
                     # same owner already supplies registration proof. A failed
                     # owner read must not fall through to another evaluator.
-                    proof=(case_verifier(packet) if configured_case_verifier
+                    proof=(configured_case_verifier(packet) if configured_case_verifier is not None
                            else evaluate_dq_case_candidate(packet,rubric))
                     decision=proof.get("decision") if isinstance(proof,dict) else None
                     _validate_case_teacher_verification(packet,proof,expected_decision=decision)
@@ -243,12 +244,15 @@ class CoreSession:
                         fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
                     return proof
                 self.readers["evaluate_case_teacher_candidate"]=evaluate_candidate
-                if case_verifier is None:
-                    def case_verifier(packet):
-                        rubric=read_rubric(packet)
-                        proof=read_dq_case_verification(packet,rubric)
-                        if read_rubric(packet)!=rubric:fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
-                        return proof
+                def case_verifier(packet):
+                    rubric=read_rubric(packet)
+                    proof=(configured_case_verifier(packet) if configured_case_verifier is not None
+                           else read_dq_case_verification(packet,rubric))
+                    _validate_case_teacher_verification(packet,proof)
+                    if (proof["owner_id"]!=rubric["owner_id"] or proof["test_digest"]!=rubric["rubric_digest"]
+                            or proof["method"]!=rubric["method"] or read_rubric(packet)!=rubric):
+                        fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
+                    return proof
             self.readers["register_teacher_candidate"] = lambda packet: register_teacher_candidate(
                 root,packet,read_rights=callbacks.get("read_rights"),read_case_verification=case_verifier)
 
