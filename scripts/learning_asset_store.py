@@ -1002,12 +1002,16 @@ def project_case_teacher_formal_row(stored,context,model_format):
 def _bind_case_teacher_formal_row(stored,row):
     """A formal row for a derived case must train the exact verified revision."""
     raw=stored["local_review_only"].get("teacher_output")
+    education=row.get("dataset_version","").startswith("native-education-")
     if not isinstance(raw,dict) or "packet_json" not in raw:
+        if education:fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
         return
     if set(raw)!={"packet_json","verification_json"} or not all(isinstance(v,str) for v in raw.values()):
         fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
     packet=_json(raw["packet_json"].encode())
     source,model=_validate_case_teacher_packet(packet)
+    if education and (packet.get("schema")!="gace.dq.teacher-candidate-return/v2" or source.get("schema")!="gace.direct-native-review/v1" or row.get("provenance")!="case_teacher_verified"):
+        fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
     receipt=_json(raw["verification_json"].encode())
     _validate_case_teacher_verification(packet,receipt)
     revision=_case_teacher_answer(packet)
@@ -2125,7 +2129,15 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         return {**selection,"packet_digest":request["packet_digest"]}
     def queue():
-        return _json(_dump(plan["queue"]).encode())
+        # Reuse the pinned owner\'s existing formal queue for approved education batches.
+        # No registration, permission, or selection is inferred from a candidate receipt.
+        read_existing=legacy.get("read_native_training_queue")
+        education=read_existing() if read_existing is not None else []
+        if not isinstance(education,list) or any(not isinstance(e,dict) or not isinstance(e.get("dataset_version"),str) or not e["dataset_version"].startswith("native-education-") for e in education):
+            fail("LEARNING_NATIVE_QUEUE_INVALID")
+        base=[e for e in plan["queue"] if e.get("objective")!="decision-v1"]
+        optional=[e for e in plan["queue"] if e.get("objective")=="decision-v1"]
+        return _json(_dump(base+education+optional).encode())
     return {**legacy,"read_selection":read_selection,"read_independent_dev":read_dev,
             "read_native_training_queue":queue}
 
@@ -2244,6 +2256,7 @@ def next_native_training(completed,read_queue):
     seen=set();seen_runs=set();previous_by_model={}
     decision_fields=fields|{"previous_version","objective","run_id"}
     decision_lane_started=False
+    education_lane_started=False
     for entry in queue:
         if (not isinstance(entry,dict) or set(entry) not in (fields,fields|{"previous_version"},decision_fields) or
             entry["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or
@@ -2258,6 +2271,10 @@ def next_native_training(completed,read_queue):
         # The first-pass completion reader relies on SFT ranges preceding all optional decision ranges.
         if decision_lane_started and not decision:fail("LEARNING_NATIVE_QUEUE_PREDECESSOR_INVALID")
         decision_lane_started=decision_lane_started or decision
+        education=entry["dataset_version"].startswith("native-education-")
+        if education_lane_started and not (education or decision):fail("LEARNING_NATIVE_QUEUE_PREDECESSOR_INVALID")
+        education_lane_started=education_lane_started or education
+        if education and (decision or not isinstance(entry.get("previous_version"),str) or not entry["previous_version"].startswith(("direct-native-","native-education-")) or entry["previous_version"].startswith("direct-native-decision-")):fail("LEARNING_NATIVE_QUEUE_PREDECESSOR_INVALID")
         run=entry.get("run_id",entry["dataset_version"])
         _id(run)
         if decision and (entry["objective"]!="decision-v1" or model!="Qwen/Qwen3.5-4B" or
