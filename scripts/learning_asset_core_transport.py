@@ -308,7 +308,12 @@ class CoreSession:
         return self.readers[op](*args)
 
     def serve(self, source, sink):
-        if read_frame(source, allow_eof=True) != {"schema": SCHEMA, "state": "READY"}:
+        ready=read_frame(source, allow_eof=True)
+        if isinstance(ready,dict) and set(ready)=={"schema","state","error"} and ready["schema"]==SCHEMA and ready["state"]=="REJECTED":
+            if ready["error"] in ("TRAINING_KB_SESSION_ALREADY_CONNECTED","TRAINING_KB_SESSION_NOT_CONFIGURED",
+                                  "TRAINING_OWNER_PEER_INVALID","TRAINING_OWNER_PROTOCOL_INVALID"):
+                fail(ready["error"])
+        if ready != {"schema": SCHEMA, "state": "READY"}:
             fail("LEARNING_CORE_SESSION_NOT_READY")
         print(json.dumps({"event":"KB_SESSION_READY"},sort_keys=True),file=sys.stderr,flush=True)
         while True:
@@ -407,6 +412,7 @@ def supervise(root, authority_sha256, *, connect_once=connect, sleep=time.sleep,
     if not authority_sha256:
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
     delay = 2
+    short_failures = 0
     while True:
         started = clock()
         try:
@@ -420,6 +426,13 @@ def supervise(root, authority_sha256, *, connect_once=connect, sleep=time.sleep,
             code = type(exc).__name__
         if clock() - started >= 60:
             delay = 2
+            short_failures = 0
+        else:
+            short_failures += 1
+        if short_failures >= 5:
+            print(json.dumps({"event":"KB_SESSION_RECONNECT_STOPPED","code":code,
+                              "consecutive_short_failures":short_failures},sort_keys=True),file=sys.stderr,flush=True)
+            fail("LEARNING_CORE_RECONNECT_EXHAUSTED")
         print(json.dumps({"event":"KB_SESSION_RECONNECT","code":code,"delay_seconds":delay},
                          sort_keys=True),file=sys.stderr,flush=True)
         sleep(delay)

@@ -512,6 +512,31 @@ class CoreTransportTests(unittest.TestCase):
                 _bind_case_teacher_formal_row(stored,{**row,"messages":[*row["messages"][:2],
                                                 {"role":"assistant","content":initial["answer"]}]})
 
+    def test_supervisor_stops_after_five_short_failures(self):
+        from unittest.mock import Mock
+        attempts=Mock(side_effect=LearningAssetContractError("LEARNING_CORE_SESSION_NOT_READY"))
+        sleeps=[]
+        with self.assertRaisesRegex(LearningAssetContractError,"RECONNECT_EXHAUSTED"):
+            transport.supervise(pathlib.Path("."),"a"*64,connect_once=attempts,sleep=sleeps.append,clock=lambda:0)
+        self.assertEqual(attempts.call_count,5)
+        self.assertEqual(sleeps,[2,4,8,16])
+
+    def test_owner_rejection_does_not_trigger_retry(self):
+        from unittest.mock import Mock
+        for code in ("TRAINING_KB_SESSION_ALREADY_CONNECTED","TRAINING_KB_SESSION_NOT_CONFIGURED",
+                     "TRAINING_OWNER_PEER_INVALID","TRAINING_OWNER_PROTOCOL_INVALID"):
+            source=io.BytesIO()
+            transport.write_frame(source,{"schema":transport.SCHEMA,"state":"REJECTED","error":code})
+            source.seek(0)
+            with self.assertRaisesRegex(LearningAssetContractError,code):
+                transport.CoreSession(pathlib.Path(".")).serve(source,io.BytesIO())
+            attempts=Mock(side_effect=LearningAssetContractError(code))
+            sleeps=[]
+            with self.assertRaisesRegex(LearningAssetContractError,code):
+                transport.supervise(pathlib.Path("."),"a"*64,connect_once=attempts,sleep=sleeps.append,clock=lambda:0)
+            self.assertEqual(attempts.call_count,1)
+            self.assertEqual(sleeps,[])
+
     def test_eof_before_ready_is_reconnectable(self):
         with self.assertRaisesRegex(LearningAssetContractError,"SESSION_NOT_READY"):
             transport.CoreSession(pathlib.Path(".")).serve(io.BytesIO(),io.BytesIO())
