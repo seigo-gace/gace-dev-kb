@@ -1731,8 +1731,19 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
         grant=read_grant(binding)
         validate_rights_readback_shape(record,grant,purpose="external_teacher_transmission",
                                       target_model=target_model,provider=provider,now=int(time.time()))
-        return record,review,grant
-    record,review,grant=_read_candidate_batch(root,[asset_id],projector=project)[0]
+        # Keep the learner's practice view label-free. The authenticated
+        # teacher-side input alone may include the exact original answer.
+        from learning_asset_public_intake import read_native_registered_pairs, NATIVE_PAIR_PROVENANCE
+        reference=None
+        pointer=stored["local_review_only"]
+        if pointer.get("provenance")==NATIVE_PAIR_PROVENANCE:
+            native=read_native_registered_pairs(root,{aid:pointer})[aid]
+            reference={"source":native["source_locator"],
+                       "teacher_model":native["payload"]["teacher_model"],
+                       "answer":native["payload"]["messages"][1]["content"]}
+            reference["reference_sha256"]=sha(_dump(reference).encode())
+        return record,review,grant,reference
+    record,review,grant,reference=_read_candidate_batch(root,[asset_id],projector=project)[0]
     current=read_grant(grant["binding"])
     if current!=grant:
         fail("LEARNING_TEACHER_INPUT_RIGHT_CHANGED")
@@ -1741,6 +1752,7 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
     body={"schema":"gace.kb.teacher-case-input/v1","source":review,"source_rights_receipt":grant,
           "provider":provider,"target_model":target_model,
           "paid_execution_authorized":False,"training_execution_authorized":False}
+    if reference is not None:body["teacher_reference"]=reference
     return {**body,"input_digest":sha(_dump(body).encode())}
 
 
@@ -1887,6 +1899,34 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         readers["read_next_native_training"]=lambda completed:next_native_training(
             completed,read_native_training_queue)
     return readers
+
+
+def read_native_training_catalog(root):
+    """Enumerate all registered native pairs, without rewriting or selecting
+    answers. The physical owner uses this catalog to provision the first pass.
+    This is neither a grant nor a semantic quality verdict.
+    """
+    from learning_asset_public_intake import NATIVE_PAIR_PROVENANCE,NATIVE_PAIR_LICENSES
+    from learning_asset_original_intake import excluded_digests
+    items=[]
+    seen=set()
+    with closing(_connect(root)) as db:
+        db.execute("BEGIN")
+        before=excluded_digests()
+        def capture(record,line):
+            row=_json(line)
+            if row.get("provenance")!=NATIVE_PAIR_PROVENANCE:return
+            locator=row.get("native_source")
+            if not isinstance(locator,dict) or locator.get("repo") not in NATIVE_PAIR_LICENSES:
+                fail("LEARNING_PUBLIC_TEACHER_ORIGINAL_BINDING")
+            key=(locator["repo"],locator["revision"],locator["file"],locator["file_sha256"],locator["row_index"])
+            if key in seen:fail("LEARNING_PUBLIC_TEACHER_DUPLICATE_ORIGINAL")
+            seen.add(key)
+            items.append({"asset_id":record["learning_asset_id"],"source":locator,
+                          "teacher_model":row["teacher_model"]})
+        _audit_all(db,active_only=True,on_train_row=capture)
+        if excluded_digests()!=before:fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
+    return sorted(items,key=lambda x:(x["source"]["repo"],x["source"]["revision"],x["source"]["file"],x["source"]["row_index"]))
 
 
 def next_native_training(completed,read_queue):

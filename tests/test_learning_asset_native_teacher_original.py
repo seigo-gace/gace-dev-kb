@@ -100,6 +100,23 @@ class NativeTeacherTests(unittest.TestCase):
             with self.assertRaisesRegex(LearningAssetContractError,"ORIGINAL_BINDING"):
                 store._bind_native_teacher_formal_row(stored,{**row,"messages":[row["messages"][0],{"role":"assistant","content":"short"}]},native)
             self.assertEqual(source.read_bytes(),before)
+            catalog=store.read_native_training_catalog(root)
+            self.assertEqual(catalog,[{"asset_id":aid,"source":native["source_locator"],
+                                       "teacher_model":original["model"]}])
+            import time
+            def read_rights(binding):
+                return {"schema":"gace.rights-confirmation.v1","binding":binding,
+                        "receipt_id":"fixture-external-right","owner_id":"fixture-rights-owner",
+                        "evidence_sha256":"a"*64,"issued_at":int(time.time())-1,
+                        "expires_at":int(time.time())+3600,"decision":"allowed",
+                        "revocation_state":"not_revoked"}
+            packet=store.read_teacher_case_input(root,target_model=model,asset_id=aid,
+                review_sha256=review["review_sha256"],read_rights=read_rights)
+            self.assertEqual(packet["teacher_reference"]["answer"],original["assistant"])
+            self.assertEqual(packet["teacher_reference"]["source"],native["source_locator"])
+            self.assertNotIn(original["assistant"],json.dumps(packet["source"],ensure_ascii=False))
+            self.assertFalse(packet["paid_execution_authorized"])
+            self.assertFalse(packet["training_execution_authorized"])
 
     def test_conflicting_representations_are_not_rewritten(self):
         row = {"input": "q", "output": "full answer", "conversations": [
