@@ -1983,6 +1983,48 @@ def read_native_training_catalog(root):
     return sorted(items,key=lambda x:(x["source"]["repo"],x["source"]["revision"],x["source"]["file"],x["source"]["row_index"]))
 
 
+def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev_versions,checkpoint_manifests):
+    """Extend the existing pinned physical owner, without candidate registration.
+    The source authorization callback is the owner's existing read_rights;
+    DEV is an unchanged, genuinely independent owner's existing receipt.
+    """
+    plan=build_direct_native_training_plan(sources,model_plans,batch_size)
+    versions={item["dataset_version"]:item for item in plan["queue"]}
+    def read_dev(version,expected_digest):
+        if version not in versions:return legacy["read_independent_dev"](version,expected_digest)
+        entry=versions[version];model=entry["target_model"]
+        if expected_digest!=entry["dev_holdout_digest"]:fail("LEARNING_FORMAL_DEV_BINDING")
+        original=dev_versions[model]
+        receipt=_json(_dump(legacy["read_independent_dev"](original,expected_digest)).encode())
+        if (receipt.get("dataset_version")!=original or receipt.get("rows_sha256")!=expected_digest
+                or receipt.get("purpose")!="DEV" or sha(_dump(receipt.get("rows")).encode())!=expected_digest):
+            fail("LEARNING_FORMAL_DEV_BINDING")
+        # Rebind only the training run identifier, not the DEV rows or owner.
+        return {**receipt,"dataset_version":version}
+    def read_selection(request):
+        version=request.get("dataset_version")
+        if version not in versions:return legacy["read_selection"](request)
+        item=versions[version];model=item["target_model"]
+        expected=item["dev_holdout_digest"]
+        if request.get("dev_holdout_digest")!=expected:fail("LEARNING_FORMAL_DEV_BINDING")
+        dev=read_dev(version,expected)
+        selection={"dataset_version":version,"target_model":model,
+                   "evaluation_snapshot_sha256":dev["evaluation_snapshot_sha256"],
+                   "policy_revision":"direct-original-v1",
+                   "direct_source":plan["direct_sources_by_version"][version]}
+        if "packet_digest" not in request:
+            if request.get("target_model")!=model:fail("LEARNING_FORMAL_TARGET_MODEL_INVALID")
+            return selection
+        if (request["packet_digest"]!=sha(_dump({k:v for k,v in request.items() if k!="packet_digest"}).encode())
+                or request.get("checkpoint_manifest_sha256")!=checkpoint_manifests[model]):
+            fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+        return {**selection,"packet_digest":request["packet_digest"]}
+    def queue():
+        return _json(_dump(plan["queue"]).encode())
+    return {**legacy,"read_selection":read_selection,"read_independent_dev":read_dev,
+            "read_native_training_queue":queue}
+
+
 def build_direct_native_training_plan(sources,model_plans,batch_size):
     """Partition original file ranges for training, without asset IDs or DB."""
     from learning_asset_public_intake import NATIVE_PAIR_LICENSES,NATIVE_TEACHER_SOURCES
