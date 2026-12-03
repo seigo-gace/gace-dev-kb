@@ -274,6 +274,62 @@ def native_source_path(root, relative_path):
 DIRECT_NATIVE_LICENSES={**NATIVE_PAIR_LICENSES,"biscet/CodeThinker-DeepSeek-Agentic":"apache-2.0"}
 
 
+DECIDER_REVISION="b44b4c9880a67291206499b86aac89004850134a"
+DECIDER_BLOBS={
+    "teacher_data/commands.jsonl":("4f9ce7b52dab8fac7356242939bbbe444f8fa2af",4301135),
+    "teacher_data/custom_questions.jsonl":("dd9a1ce793aad51e53cda14a76ba34de2e15fd1a",8137576),
+    "teacher_data/routing_messages.jsonl":("e1287a810c9d374c37c8ff4c90feb0c5cd5b8e14",5057464),
+    "teacher_data/routing_terse.jsonl":("9a6e11da8d31d55a5e97054d17d14b7438797c37",3578521),
+    "teacher_data/situations.jsonl":("e914be3b8181f88a5f9b5be819204cdf53bcd177",1492316),
+}
+
+
+def public_decider_messages(original):
+    """Ephemeral prompt/label binding; no rewritten source file or registration.
+    The decision-only optimizer projects the typed original, not these strings.
+    """
+    if "questions" in original:
+        questions=[];labels=[]
+        for q in original["questions"]:
+            questions.append({k:v for k,v in q.items() if k in ("type","instructions","criteria","options")})
+            labels.append({k:v for k,v in q.items() if k in ("answer","teacher_ok","teacher_p")})
+        prompt={"state":original["state"],"questions":questions}
+    else:
+        prompt={k:original[k] for k in ("situation","question","options")}
+        labels={"answer":original["answer"]}
+    return [{"role":"user","content":encoded(prompt).decode("utf-8")},
+            {"role":"assistant","content":encoded(labels).decode("utf-8")}]
+
+
+def read_direct_public_decision_range(root,source,*,dataset_version,target_model):
+    if (source["repo"]!="Mapika/decider" or source["revision"]!=DECIDER_REVISION
+            or source["file"] not in DECIDER_BLOBS or target_model!="Qwen/Qwen3.5-4B"
+            or not dataset_version.startswith("direct-native-decision-")
+            or type(source["row_start"]) is not int or source["row_start"]<0
+            or type(source["row_count"]) is not int or not 1<=source["row_count"]<=1000):
+        fail("PUBLIC_DECIDER_SOURCE_INVALID")
+    path=native_source_path(root,"public-decision-teacher/Mapika/decider/"+DECIDER_REVISION+"/"+source["file"])
+    expected,size=DECIDER_BLOBS[source["file"]]
+    before=path.stat()
+    raw=path.read_bytes()
+    if len(raw)!=size or hashlib.sha1(("blob "+str(size)+"\\0").encode()+raw).hexdigest()!=expected or hashlib.sha256(raw).hexdigest()!=source["file_sha256"]:
+        fail("PUBLIC_DECIDER_SOURCE_HASH_MISMATCH")
+    start=source["row_start"];count=source["row_count"];result=[]
+    for index,line in enumerate(islice(raw.splitlines(),start,start+count),start):
+        original=parse(line)
+        if not isinstance(original,dict):fail("PUBLIC_DECIDER_ORIGINAL_INVALID")
+        locator={"repo":source["repo"],"revision":source["revision"],"file":source["file"],
+                 "file_sha256":source["file_sha256"],"row_index":index,
+                 "source_row_sha256":sha(encoded(original)),"split":"train"}
+        result.append({"schema":"gace.direct-public-decision/v1","dataset_version":dataset_version,
+              "student_model":target_model,"source_locator":locator,"teacher_model":"Qwen/Qwen3.5-27B",
+              "original":original,"messages":public_decider_messages(original)})
+    after=path.stat()
+    if len(result)!=count or (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
+        fail("PUBLIC_DECIDER_SOURCE_CHANGED_OR_INCOMPLETE")
+    return result
+
+
 def read_direct_native_training_range(root,source_range,*,dataset_version,target_model):
     """Read the original files into memory for the existing trainer.
     No KB database, candidate registration, derived file or teacher API.
@@ -284,6 +340,8 @@ def read_direct_native_training_range(root,source_range,*,dataset_version,target
             or target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")):
         fail("PUBLIC_DIRECT_NATIVE_RANGE_INVALID")
     repo=source_range["repo"]
+    if repo=="Mapika/decider":
+        return read_direct_public_decision_range(root,source_range,dataset_version=dataset_version,target_model=target_model)
     if repo not in DIRECT_NATIVE_LICENSES or NATIVE_TEACHER_SOURCES.get(repo)!=(source_range["revision"],source_range["file"]):
         fail("PUBLIC_TEACHER_PAIR_ENCODER_UNAVAILABLE")
     relative="DeepSeek-teacher/train/"+repo+"/"+source_range["revision"]+"/"+source_range["file"]
