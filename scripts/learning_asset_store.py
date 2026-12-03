@@ -2030,18 +2030,22 @@ def read_native_training_catalog(root):
     return sorted(items,key=lambda x:(x["source"]["repo"],x["source"]["revision"],x["source"]["file"],x["source"]["row_index"]))
 
 
-def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev_versions,checkpoint_manifests):
+def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev_versions,checkpoint_manifests,decision=None):
     """Extend the existing pinned physical owner, without candidate registration.
     The source authorization callback is the owner's existing read_rights;
     DEV is an unchanged, genuinely independent owner's existing receipt.
     """
     plan=build_direct_native_training_plan(sources,model_plans,batch_size)
+    if decision is not None:
+        extra=build_direct_decision_training_plan(decision["sources"],decision["model_plan"],decision["batch_size"])
+        plan={"queue":plan["queue"]+extra["queue"],"direct_sources_by_version":{**plan["direct_sources_by_version"],**extra["direct_sources_by_version"]}}
+        next_native_training([],lambda:plan["queue"])
     versions={item["dataset_version"]:item for item in plan["queue"]}
     def read_dev(version,expected_digest):
         if version not in versions:return legacy["read_independent_dev"](version,expected_digest)
         entry=versions[version];model=entry["target_model"]
         if expected_digest!=entry["dev_holdout_digest"]:fail("LEARNING_FORMAL_DEV_BINDING")
-        original=dev_versions[model]
+        original=decision["dev_version"] if entry.get("objective")=="decision-v1" else dev_versions[model]
         receipt=_json(_dump(legacy["read_independent_dev"](original,expected_digest)).encode())
         if (receipt.get("dataset_version")!=original or receipt.get("rows_sha256")!=expected_digest
                 or receipt.get("purpose")!="DEV" or sha(_dump(receipt.get("rows")).encode())!=expected_digest):
@@ -2063,13 +2067,43 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
             if request.get("target_model")!=model:fail("LEARNING_FORMAL_TARGET_MODEL_INVALID")
             return selection
         if (request["packet_digest"]!=sha(_dump({k:v for k,v in request.items() if k!="packet_digest"}).encode())
-                or request.get("checkpoint_manifest_sha256")!=checkpoint_manifests[model]):
+                or request.get("checkpoint_manifest_sha256")!=checkpoint_manifests[model]
+                or (item.get("objective")=="decision-v1")!=(request.get("params",{}).get("objective")=="decision-v1")):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         return {**selection,"packet_digest":request["packet_digest"]}
     def queue():
         return _json(_dump(plan["queue"]).encode())
     return {**legacy,"read_selection":read_selection,"read_independent_dev":read_dev,
             "read_native_training_queue":queue}
+
+
+def build_direct_decision_training_plan(sources,model_plan,batch_size):
+    """Original Decider file ranges, one decision-head lineage, no registration.
+    DEV digest and source rights must be supplied by the existing owners.
+    """
+    from learning_asset_public_intake import DECIDER_REVISION,DECIDER_BLOBS
+    if (not isinstance(sources,list) or not sources or type(batch_size) is not int or not 1<=batch_size<=128
+            or not isinstance(model_plan,dict) or set(model_plan)!={"target_model","dev_holdout_digest","memory_reservation_bytes"}
+            or model_plan["target_model"]!="Qwen/Qwen3.5-4B"):
+        fail("LEARNING_NATIVE_PLAN_INVALID")
+    queue=[];selection={};seen=set();previous=None
+    for source in sources:
+        if (not isinstance(source,dict) or set(source)!={"repo","revision","file","file_sha256","row_count"}
+                or source["repo"]!="Mapika/decider" or source["revision"]!=DECIDER_REVISION
+                or source["file"] not in DECIDER_BLOBS or source["file"] in seen
+                or not isinstance(source["file_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",source["file_sha256"])
+                or type(source["row_count"]) is not int or source["row_count"]<=0):
+            fail("LEARNING_NATIVE_PLAN_INVALID")
+        seen.add(source["file"])
+        for start in range(0,source["row_count"],batch_size):
+            span={**source,"row_start":start,"row_count":min(batch_size,source["row_count"]-start)}
+            key=sha(_dump([model_plan,previous,span]).encode())[:40]
+            version="direct-native-decision-"+key;run="decision-"+key
+            queue.append({**model_plan,"dataset_version":version,"previous_version":previous,
+                          "objective":"decision-v1","run_id":run})
+            selection[version]=span;previous=run
+    next_native_training([],lambda:queue)
+    return {"queue":queue,"direct_sources_by_version":selection}
 
 
 def build_direct_native_training_plan(sources,model_plans,batch_size):
@@ -2141,9 +2175,10 @@ def next_native_training(completed,read_queue):
     queue=_json(_dump(read_queue()).encode())
     if not isinstance(queue,list):fail("LEARNING_NATIVE_QUEUE_INVALID")
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
-    seen=set();previous_by_model={}
+    seen=set();seen_runs=set();previous_by_model={}
+    decision_fields=fields|{"previous_version","objective","run_id"}
     for entry in queue:
-        if (not isinstance(entry,dict) or set(entry) not in (fields,fields|{"previous_version"}) or
+        if (not isinstance(entry,dict) or set(entry) not in (fields,fields|{"previous_version"},decision_fields) or
             entry["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or
             not isinstance(entry["dev_holdout_digest"],str) or
             not re.fullmatch("[a-f0-9]{64}",entry["dev_holdout_digest"]) or
@@ -2152,13 +2187,21 @@ def next_native_training(completed,read_queue):
             fail("LEARNING_NATIVE_QUEUE_INVALID")
         _id(entry["dataset_version"])
         model=entry["target_model"]
-        if entry.get("previous_version")!=previous_by_model.get(model):
+        decision=set(entry)==decision_fields
+        run=entry.get("run_id",entry["dataset_version"])
+        _id(run)
+        if decision and (entry["objective"]!="decision-v1" or model!="Qwen/Qwen3.5-4B" or
+                not run.startswith("decision-") or not entry["dataset_version"].startswith("direct-native-decision-")):
+            fail("LEARNING_NATIVE_QUEUE_INVALID")
+        if not decision and entry["dataset_version"].startswith("direct-native-decision-"):fail("LEARNING_NATIVE_QUEUE_INVALID")
+        lane=(model,"decision" if decision else "sft")
+        if entry.get("previous_version")!=previous_by_model.get(lane):
             fail("LEARNING_NATIVE_QUEUE_PREDECESSOR_INVALID")
-        previous_by_model[model]=entry["dataset_version"]
-        if entry["dataset_version"] in seen:fail("LEARNING_NATIVE_QUEUE_INVALID")
-        seen.add(entry["dataset_version"])
+        previous_by_model[lane]=run
+        if entry["dataset_version"] in seen or run in seen_runs:fail("LEARNING_NATIVE_QUEUE_INVALID")
+        seen.add(entry["dataset_version"]);seen_runs.add(run)
     if _json(_dump(read_queue()).encode())!=queue:fail("LEARNING_NATIVE_QUEUE_CHANGED")
-    return next((entry for entry in queue if entry["dataset_version"] not in completed and
+    return next((entry for entry in queue if entry.get("run_id",entry["dataset_version"]) not in completed and
                  (entry.get("previous_version") is None or entry["previous_version"] in completed)),None)
 
 
