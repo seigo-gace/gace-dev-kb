@@ -65,7 +65,7 @@ class DirectOriginalSourceTests(unittest.TestCase):
             binding={k:review[k] for k in ("asset_id","case_id","review_sha256","dataset_version")}
             binding.update(run_id=version,target_model=model,prompt_sha256="c"*64)
             weight={"schema":"gace.ai-core.inference-weight/v1","gate_model":"qwen35","model_id":model,"status":"NOT_VERIFIED",
-                    "training_run_id":version,"trained_binding_digest":"d"*64,"artifact_sha256":"e"*64}
+                    "training_run_id":"native-education-previous","trained_binding_digest":"d"*64,"artifact_sha256":"e"*64}
             common={"data_class":"LOCAL_ONLY","teacher_called":False,"training_execution_authorized":False,
                     "quality_status":"NOT_INDEPENDENTLY_VERIFIED","finish_reason":"stop","weight_identity":weight}
             def digest(value):return sha(_dump(value).encode())

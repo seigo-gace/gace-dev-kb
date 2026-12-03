@@ -737,7 +737,7 @@ def _validate_case_teacher_packet(packet):
                 or weight!=revision["weight_identity"] or weight.get("schema")!="gace.ai-core.inference-weight/v1"
                 or weight.get("model_id")!=base.get("target_model")
                 or not isinstance(weight.get("training_run_id"),str)
-                or not weight["training_run_id"].startswith("direct-native-")
+                or not weight["training_run_id"].startswith(("direct-native-","native-education-"))
                 or weight["training_run_id"].startswith("direct-native-decision-")
                 or not all(_case_teacher_hash(weight.get(k)) for k in ("trained_binding_digest","artifact_sha256"))):
             fail("LEARNING_CASE_TEACHER_NATIVE_WEIGHT_BINDING")
