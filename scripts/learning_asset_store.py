@@ -1746,7 +1746,8 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
 
 def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                                read_verified_row, normalize_rows, read_owner_consumption,
-                               read_independent_dev, read_coverage_decision=None, read_replay_queue=None, teacher_only=False):
+                               read_independent_dev, read_coverage_decision=None, read_replay_queue=None, teacher_only=False,
+                               read_native_training_queue=None):
     """Compose the existing KB store with actual owner readers.
 
     This is an in-process adapter for the installed owner, not a network
@@ -1881,7 +1882,38 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         readers["read_next_formal_replay"]=lambda model,parent,digest:read_next_formal_replay(
             root,target_model=model,parent_version=parent,parent_consumption_digest=digest,
             read_queue=read_replay_queue,read_selection=read_selection)
+    if read_native_training_queue is not None:
+        if not callable(read_native_training_queue):fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+        readers["read_next_native_training"]=lambda completed:next_native_training(
+            completed,read_native_training_queue)
     return readers
+
+
+def next_native_training(completed,read_queue):
+    """Return only a pinned owner's next original-teacher batch descriptor.
+    The ordinary formal readers still independently admit every row and DEV.
+    No source content, rights or verification is synthesized here.
+    """
+    if not isinstance(completed,list) or len(completed)!=len(set(completed)):
+        fail("LEARNING_NATIVE_QUEUE_INVALID")
+    for version in completed:_id(version)
+    queue=_json(_dump(read_queue()).encode())
+    if not isinstance(queue,list):fail("LEARNING_NATIVE_QUEUE_INVALID")
+    fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
+    seen=set()
+    for entry in queue:
+        if (not isinstance(entry,dict) or set(entry)!=fields or
+            entry["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or
+            not isinstance(entry["dev_holdout_digest"],str) or
+            not re.fullmatch("[a-f0-9]{64}",entry["dev_holdout_digest"]) or
+            type(entry["memory_reservation_bytes"]) is not int or
+            not 0<entry["memory_reservation_bytes"]<34*1024**3):
+            fail("LEARNING_NATIVE_QUEUE_INVALID")
+        _id(entry["dataset_version"])
+        if entry["dataset_version"] in seen:fail("LEARNING_NATIVE_QUEUE_INVALID")
+        seen.add(entry["dataset_version"])
+    if _json(_dump(read_queue()).encode())!=queue:fail("LEARNING_NATIVE_QUEUE_CHANGED")
+    return next((entry for entry in queue if entry["dataset_version"] not in completed),None)
 
 
 def project_native_teacher_formal_row(stored,context,model_format,proof,native):

@@ -28,6 +28,7 @@ OPS = {
     "probe": 0, "prepare_formal_batch": 3, "read_authorized_verified_batch": 1, "read_dev_holdout": 2,
     "read_kb_consumption": 1, "record_kb_consumption": 2, "read_auto_coverage": 1,
     "read_next_formal_replay": 3,
+    "read_next_native_training": 1,
     "read_consumed_student_practice": 3,
     "read_selected_student_practice": 3,
     "register_teacher_candidate": 1,
@@ -108,6 +109,8 @@ def load_authority(root, expected):
         readers["read_coverage_decision"]=pinned("read_coverage_decision")
     if hasattr(module,"read_replay_queue"):
         readers["read_replay_queue"]=pinned("read_replay_queue")
+    if hasattr(module,"read_native_training_queue"):
+        readers["read_native_training_queue"]=pinned("read_native_training_queue")
     if hasattr(module,"read_case_verification"):
         readers["read_case_verification"]=pinned("read_case_verification")
     if hasattr(module,"read_case_rubric"):
