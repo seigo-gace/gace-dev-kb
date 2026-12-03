@@ -271,6 +271,31 @@ def native_source_path(root, relative_path):
     return source
 
 
+def read_direct_native_training_range(root,source_range,*,dataset_version,target_model):
+    """Read the original files into memory for the existing trainer.
+    No KB database, candidate registration, derived file or teacher API.
+    """
+    fields={"repo","revision","file","file_sha256","row_start","row_count"}
+    if (not isinstance(source_range,dict) or set(source_range)!=fields
+            or not isinstance(dataset_version,str) or not dataset_version.startswith("direct-native-")
+            or target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")):
+        fail("PUBLIC_DIRECT_NATIVE_RANGE_INVALID")
+    repo=source_range["repo"]
+    if repo not in NATIVE_PAIR_LICENSES or NATIVE_TEACHER_SOURCES.get(repo)!=(source_range["revision"],source_range["file"]):
+        fail("PUBLIC_TEACHER_PAIR_ENCODER_UNAVAILABLE")
+    relative="DeepSeek-teacher/train/"+repo+"/"+source_range["revision"]+"/"+source_range["file"]
+    path=native_source_path(root,relative)
+    records=read_native_teacher_pairs(path,repo=repo,revision=source_range["revision"],
+         source_file=source_range["file"],expected_sha=source_range["file_sha256"],
+         start=source_range["row_start"],limit=source_range["row_count"])
+    if len(records)!=source_range["row_count"]:
+        fail("PUBLIC_DIRECT_NATIVE_RANGE_INCOMPLETE")
+    return [{"schema":"gace.direct-native-teacher-pair/v1","dataset_version":dataset_version,
+             "student_model":target_model,"source_locator":record["source_locator"],
+             "teacher_model":record["payload"]["teacher_model"],
+             "messages":record["payload"]["messages"]} for record in records]
+
+
 def register_native_teacher_range(root, source, *, repo, revision, source_file, expected_sha, start=0, limit=100):
     """Register only original locators and the existing family index in KB.
 

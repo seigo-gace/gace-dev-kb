@@ -1756,6 +1756,45 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
     return {**body,"input_digest":sha(_dump(body).encode())}
 
 
+def read_direct_original_batch(root,selection,*,read_rights,normalize_rows):
+    """Authorize one original source, not thousands of registered KB rows.
+    The existing authenticated rights owner must return the exact source grant.
+    """
+    import time
+    from learning_asset_public_intake import read_direct_native_training_range
+    version=selection["dataset_version"];model=selection["target_model"];source=selection["direct_source"]
+    binding={"schema":"gace.native-source-rights-binding/v1","source":
+             {k:source[k] for k in ("repo","revision","file","file_sha256")},
+             "target_model":model,"purpose":"local_learning"}
+    grant=_json(_dump(read_rights(binding)).encode())
+    def validate(value):
+        fields={"schema","binding","receipt_id","owner_id","evidence_sha256","issued_at","expires_at","revocation_state","decision"}
+        if (not isinstance(value,dict) or set(value)!=fields or value["schema"]!="gace.rights-confirmation.v1"
+                or value["binding"]!=binding or value["decision"]!="allowed" or value["revocation_state"]!="not_revoked"
+                or type(value["issued_at"]) is not int or type(value["expires_at"]) is not int
+                or not 0<value["issued_at"]<=int(time.time())<value["expires_at"]
+                or not isinstance(value["evidence_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",value["evidence_sha256"])):
+            fail("LEARNING_DIRECT_SOURCE_RIGHT_DENIED")
+        _id(value["receipt_id"]);_id(value["owner_id"])
+        if value["owner_id"] in ("self","anonymous","teacher_model"):fail("LEARNING_DIRECT_SOURCE_RIGHT_DENIED")
+    validate(grant)
+    rows=read_direct_native_training_range(root,source,dataset_version=version,target_model=model)
+    normalized=normalize_rows(_json(_dump(rows).encode()),model)
+    if not isinstance(normalized,list) or len(normalized)!=len(rows):
+        fail("LEARNING_FORMAL_NORMALIZER_INVALID")
+    for item,row in zip(normalized,rows):
+        if (not isinstance(item,(list,tuple)) or len(item)!=4
+            or item[0]!="native-"+sha(_dump(row["source_locator"]).encode())
+            or item[1]!=sha(_dump(row).encode()) or item[2]!=row["messages"]
+            or not isinstance(item[3],dict) or item[3].get("direct_original") is not True):
+            fail("LEARNING_FORMAL_NORMALIZER_BINDING")
+    current=read_rights(binding)
+    validate(current)
+    if current!=grant:fail("LEARNING_FORMAL_RIGHTS_CHANGED")
+    return {"dataset_version":version,"dataset_digest":sha(_dump(normalized).encode()),
+            "rights_receipt_sha256":sha(_dump([grant]).encode()),"rows":rows}
+
+
 def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                                read_verified_row, normalize_rows, read_owner_consumption,
                                read_independent_dev, read_coverage_decision=None, read_replay_queue=None, teacher_only=False,
@@ -1769,6 +1808,10 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
                                      normalize_rows,read_owner_consumption,read_independent_dev)):
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
     def selected_batch(selection, dev_digest):
+        if selection.get("dataset_version","").startswith("direct-native-"):
+            fields={"dataset_version","target_model","evaluation_snapshot_sha256","policy_revision","direct_source"}
+            if set(selection)!=fields:fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+            return read_direct_original_batch(root,selection,read_rights=read_rights,normalize_rows=normalize_rows)
         fields={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
         if not isinstance(selection,dict) or set(selection) not in (fields,fields|{"full_replay"}):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
@@ -1784,7 +1827,9 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
             fail("LEARNING_FORMAL_JOB_BINDING")
         selected=read_selection(_json(_dump(job).encode()))
         selection_fields={"packet_digest","dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
-        if not isinstance(selected,dict) or set(selected) not in (selection_fields,selection_fields|{"full_replay"}) or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
+        direct_fields=(selection_fields-{"asset_ids"})|{"direct_source"}
+        allowed=(direct_fields,) if job["dataset_version"].startswith("direct-native-") else (selection_fields,selection_fields|{"full_replay"})
+        if not isinstance(selected,dict) or set(selected) not in allowed or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         selection=_json(_dump(selected).encode())
         dev(job["dataset_version"],job["dev_holdout_digest"])
@@ -1819,6 +1864,14 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         return rows
     def dev(version,expected_digest):
         _id(version)
+        if version.startswith("direct-native-"):
+            # The existing owner reads DEV by exact version; no KB snapshot.
+            receipt=read_independent_dev(version,expected_digest)
+            if not isinstance(receipt,dict):fail("LEARNING_FORMAL_DEV_BINDING")
+            snapshot=receipt.get("evaluation_snapshot_sha256")
+            if not isinstance(snapshot,str) or not re.fullmatch(r"[a-f0-9]{64}",snapshot):
+                fail("LEARNING_FORMAL_DEV_BINDING")
+            return read_dev_rows(version,expected_digest,snapshot)
         with closing(_connect(root)) as db:
             snapshot=_formal_snapshot(db,version)
         if snapshot.get("dev_holdout_digest")!=expected_digest or expected_digest is None:
@@ -1841,9 +1894,10 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if (not isinstance(selection,dict) or selection.get("dataset_version")!=version
                 or selection.get("target_model")!=target_model):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
-        # Verify DEV before writing the immutable training snapshot.
+        # Direct source learning does not create a KB snapshot.
         fields={"dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
-        if set(selection) not in (fields,fields|{"full_replay"}):
+        allowed=((fields-{"asset_ids"})|{"direct_source"},) if version.startswith("direct-native-") else (fields,fields|{"full_replay"})
+        if set(selection) not in allowed:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         dev_rows=read_dev_rows(version,dev_digest,selection["evaluation_snapshot_sha256"])
         value=selected_batch(selection,dev_digest)
@@ -1927,6 +1981,33 @@ def read_native_training_catalog(root):
         _audit_all(db,active_only=True,on_train_row=capture)
         if excluded_digests()!=before:fail("LEARNING_STORE_EXCLUSION_POLICY_CHANGED")
     return sorted(items,key=lambda x:(x["source"]["repo"],x["source"]["revision"],x["source"]["file"],x["source"]["row_index"]))
+
+
+def build_direct_native_training_plan(sources,model_plans,batch_size):
+    """Partition original file ranges for training, without asset IDs or DB."""
+    from learning_asset_public_intake import NATIVE_PAIR_LICENSES,NATIVE_TEACHER_SOURCES
+    if not isinstance(sources,list) or not sources or type(batch_size) is not int or not 1<=batch_size<=128:
+        fail("LEARNING_NATIVE_PLAN_INVALID")
+    queue=[];selection={};seen=set()
+    for source in sources:
+        if (not isinstance(source,dict) or set(source)!={"repo","revision","file","file_sha256","row_count"}
+                or source["repo"] not in NATIVE_PAIR_LICENSES or source["repo"] in seen
+                or NATIVE_TEACHER_SOURCES.get(source["repo"])!=(source["revision"],source["file"])
+                or not isinstance(source["file_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",source["file_sha256"])
+                or type(source["row_count"]) is not int or source["row_count"]<=0):
+            fail("LEARNING_NATIVE_PLAN_INVALID")
+        seen.add(source["repo"])
+    for model in model_plans:
+        previous=None
+        for source in sources:
+            for start in range(0,source["row_count"],batch_size):
+                span={**source,"row_start":start,"row_count":min(batch_size,source["row_count"]-start)}
+                version="direct-native-"+sha(_dump([model,previous,span]).encode())[:48]
+                queue.append({**model,"dataset_version":version,"previous_version":previous})
+                selection[version]=span
+                previous=version
+    next_native_training([],lambda:queue)
+    return {"queue":queue,"direct_sources_by_version":selection}
 
 
 def build_native_training_plan(catalog,model_plans,batch_size):
