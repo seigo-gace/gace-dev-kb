@@ -271,6 +271,9 @@ def native_source_path(root, relative_path):
     return source
 
 
+DIRECT_NATIVE_LICENSES={**NATIVE_PAIR_LICENSES,"biscet/CodeThinker-DeepSeek-Agentic":"apache-2.0"}
+
+
 def read_direct_native_training_range(root,source_range,*,dataset_version,target_model):
     """Read the original files into memory for the existing trainer.
     No KB database, candidate registration, derived file or teacher API.
@@ -281,7 +284,7 @@ def read_direct_native_training_range(root,source_range,*,dataset_version,target
             or target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")):
         fail("PUBLIC_DIRECT_NATIVE_RANGE_INVALID")
     repo=source_range["repo"]
-    if repo not in NATIVE_PAIR_LICENSES or NATIVE_TEACHER_SOURCES.get(repo)!=(source_range["revision"],source_range["file"]):
+    if repo not in DIRECT_NATIVE_LICENSES or NATIVE_TEACHER_SOURCES.get(repo)!=(source_range["revision"],source_range["file"]):
         fail("PUBLIC_TEACHER_PAIR_ENCODER_UNAVAILABLE")
     relative="DeepSeek-teacher/train/"+repo+"/"+source_range["revision"]+"/"+source_range["file"]
     path=native_source_path(root,relative)
@@ -290,10 +293,18 @@ def read_direct_native_training_range(root,source_range,*,dataset_version,target
          start=source_range["row_start"],limit=source_range["row_count"])
     if len(records)!=source_range["row_count"]:
         fail("PUBLIC_DIRECT_NATIVE_RANGE_INCOMPLETE")
-    return [{"schema":"gace.direct-native-teacher-pair/v1","dataset_version":dataset_version,
-             "student_model":target_model,"source_locator":record["source_locator"],
-             "teacher_model":record["payload"]["teacher_model"],
-             "messages":record["payload"]["messages"]} for record in records]
+    result=[]
+    for record in records:
+        payload=record["payload"]
+        body={"dataset_version":dataset_version,"student_model":target_model,
+              "source_locator":record["source_locator"],"teacher_model":payload["teacher_model"]}
+        if "messages" in payload:
+            body.update(schema="gace.direct-native-teacher-pair/v1",messages=payload["messages"])
+        else:
+            body.update(schema="gace.direct-native-teacher-trajectory/v1",
+                        messages=payload["prompt"]+payload["completion"],completion_start=len(payload["prompt"]))
+        result.append(body)
+    return result
 
 
 def register_native_teacher_range(root, source, *, repo, revision, source_file, expected_sha, start=0, limit=100):

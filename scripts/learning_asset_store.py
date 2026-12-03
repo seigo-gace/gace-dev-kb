@@ -1781,11 +1781,12 @@ def direct_source_right(root,source,model,purpose,read_rights):
 
 def direct_original_review(row):
     source=row["source_locator"];case="native-"+sha(_dump(source).encode())
+    instruction=_dump(row["messages"][:row["completion_start"]]) if "completion_start" in row else row["messages"][0]["content"]
     body={"schema":"gace.direct-native-review/v1","asset_id":case,"case_id":case,
           "dataset_version":row["dataset_version"],"source_sha256":source["source_row_sha256"],
           "archive_sha256":source["file_sha256"],
-          "example_group_id":"prompt:"+sha(_dump(row["messages"][0]["content"]).encode()),
-          "kind":"sft","review_input":{"instruction":row["messages"][0]["content"],"context":""},
+          "example_group_id":"prompt:"+sha(_dump(instruction).encode()),
+          "kind":"sft","review_input":{"instruction":instruction,"context":""},
           "authority":"DIRECT_ORIGINAL_READ_ONLY","execution_authorized":False}
     return {**body,"review_sha256":sha(_dump(body).encode())}
 
@@ -1805,7 +1806,7 @@ def read_direct_teacher_case_input(root,model,version,case_id,review_digest,dev_
     row=matches[0];review=direct_original_review(row)
     if review["review_sha256"]!=review_digest:fail("LEARNING_DIRECT_SOURCE_BINDING_INVALID")
     reference={"source":row["source_locator"],"teacher_model":row["teacher_model"],
-               "answer":row["messages"][1]["content"]}
+               "answer":_dump(row["messages"][row["completion_start"]:]) if "completion_start" in row else row["messages"][1]["content"]}
     reference["reference_sha256"]=sha(_dump(reference).encode())
     if read_selection(request)!=selection or direct_source_right(root,source,model,"external_teacher_transmission",read_rights)!=grant:
         fail("LEARNING_FORMAL_RIGHTS_CHANGED")
@@ -2073,13 +2074,13 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
 
 def build_direct_native_training_plan(sources,model_plans,batch_size):
     """Partition original file ranges for training, without asset IDs or DB."""
-    from learning_asset_public_intake import NATIVE_PAIR_LICENSES,NATIVE_TEACHER_SOURCES
+    from learning_asset_public_intake import DIRECT_NATIVE_LICENSES,NATIVE_TEACHER_SOURCES
     if not isinstance(sources,list) or not sources or type(batch_size) is not int or not 1<=batch_size<=128:
         fail("LEARNING_NATIVE_PLAN_INVALID")
     queue=[];selection={};seen=set()
     for source in sources:
         if (not isinstance(source,dict) or set(source)!={"repo","revision","file","file_sha256","row_count"}
-                or source["repo"] not in NATIVE_PAIR_LICENSES or source["repo"] in seen
+                or source["repo"] not in DIRECT_NATIVE_LICENSES or source["repo"] in seen
                 or NATIVE_TEACHER_SOURCES.get(source["repo"])!=(source["revision"],source["file"])
                 or not isinstance(source["file_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",source["file_sha256"])
                 or type(source["row_count"]) is not int or source["row_count"]<=0):
