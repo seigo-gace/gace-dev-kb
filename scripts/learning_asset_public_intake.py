@@ -155,6 +155,96 @@ def project(dataset, row, *, source_sha, revision, source_file, row_index):
                                "source_row_sha256": sha(encoded(row)), "split": "train"},
             "curriculum_hint": {"qwen35": qwen, "coder": coder}}
 
+# Native teacher originals: read the existing files, never create a second
+# dataset, replace text, or infer teacher identity from a repository name.
+NATIVE_TEACHER_SOURCES = {
+    "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": (
+        "4fe95cc9ffb21c820d22f162f94c232d57e48a62", "train.csv"),
+    "Jackrong/DeepSeek-V4-Distill-8000x": (
+        "25f6ba88065a5add3c34a36b2eb43f55ff709b6f", "data/train.jsonl"),
+    "biscet/CodeThinker-DeepSeek-Agentic": (
+        "4ee67ef1dae0bd32de0eb3d7a15c1cdacd345783", "jsonl/sft/train.jsonl.gz"),
+}
+
+
+def native_teacher_payload(repo, row):
+    """Return the original training fields, without any content transformation."""
+    if not isinstance(row, dict):
+        fail("PUBLIC_TEACHER_ROW_INVALID")
+    if repo == "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500":
+        return {"messages": [{"role": "user", "content": text_field(row.get("user"))},
+                             {"role": "assistant", "content": text_field(row.get("assistant"))}],
+                "teacher_model": text_field(row.get("model"))}
+    if repo == "Jackrong/DeepSeek-V4-Distill-8000x":
+        user, answer = text_field(row.get("input")), text_field(row.get("output"))
+        conversations = row.get("conversations")
+        # The redundant representations must agree; never choose a shorter
+        # answer or silently omit turns from a conflicting original.
+        if conversations != [{"from": "user", "value": user},
+                             {"from": "assistant", "value": answer}]:
+            fail("PUBLIC_TEACHER_PAIR_REPRESENTATION_CONFLICT")
+        meta = row.get("meta")
+        if not isinstance(meta, dict):
+            fail("PUBLIC_TEACHER_ROW_INVALID")
+        return {"messages": [{"role": "user", "content": user},
+                             {"role": "assistant", "content": answer}],
+                "teacher_model": text_field(meta.get("teacher_model"))}
+    if repo == "biscet/CodeThinker-DeepSeek-Agentic":
+        prompt, completion = row.get("prompt"), row.get("completion")
+        if row.get("split") != "train" or not isinstance(prompt, list) or not prompt or not isinstance(completion, list) or not completion:
+            fail("PUBLIC_TEACHER_ROW_INVALID")
+        if any(not isinstance(m, dict) or not isinstance(m.get("role"), str)
+               for m in prompt + completion):
+            fail("PUBLIC_TEACHER_ROW_INVALID")
+        # Do not flatten reasoning_content, tool_calls, names or tool IDs.
+        return {"prompt": prompt, "completion": completion,
+                "teacher_model": text_field(row.get("teacher_model"))}
+    fail("PUBLIC_TEACHER_SOURCE_UNSUPPORTED")
+
+
+def read_native_teacher_pairs(source, *, repo, revision, source_file, expected_sha, start=0, limit=100):
+    """Read an exact range directly from a completed, previously located original.
+
+    The caller supplies the verified source digest and existing owner selection.
+    Returned records are source data, NOT rights, independent verification or
+    an authorized formal training batch. No files are created or modified.
+    """
+    import csv
+    import gzip
+    if NATIVE_TEACHER_SOURCES.get(repo) != (revision, source_file):
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    if type(start) is not int or start < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+        fail("PUBLIC_INTAKE_RANGE_INVALID")
+    if not isinstance(expected_sha, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha):
+        fail("PUBLIC_INTAKE_SOURCE_HASH_INVALID")
+    source = Path(source)
+    if source.is_symlink() or not source.is_file() or source.name != Path(source_file).name:
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    if file_sha(source) != expected_sha:
+        fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
+    before = source.stat()
+    if source_file.endswith(".csv"):
+        csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
+        with source.open("r", encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            rows = list(islice(reader, start, start + limit))
+    else:
+        opener = gzip.open if source_file.endswith(".gz") else open
+        with opener(source, "rb") as stream:
+            rows = [parse(line) for line in islice(stream, start, start + limit)]
+    after = source.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+    result = []
+    for index, row in enumerate(rows, start):
+        payload = native_teacher_payload(repo, row)
+        result.append({"source_locator": {"repo": repo, "revision": revision,
+                       "file": source_file, "file_sha256": expected_sha,
+                       "row_index": index, "source_row_sha256": sha(encoded(row)),
+                       "split": "train"}, "original": row, "payload": payload})
+    return result
+
+
 def original_train_file(dataset, name):
     # All three original providers declare a single train split. Bind the
     # source-repository path rather than relabeling an arbitrary local file.
