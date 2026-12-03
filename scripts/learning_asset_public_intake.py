@@ -180,8 +180,8 @@ def native_teacher_payload(repo, row):
         conversations = row.get("conversations")
         # The redundant representations must agree; never choose a shorter
         # answer or silently omit turns from a conflicting original.
-        if conversations != [{"from": "user", "value": user},
-                             {"from": "assistant", "value": answer}]:
+        if conversations not in ([{"from": "user", "value": user}, {"from": "assistant", "value": answer}],
+                                 [{"from": "human", "value": user}, {"from": "gpt", "value": answer}]):
             fail("PUBLIC_TEACHER_PAIR_REPRESENTATION_CONFLICT")
         meta = row.get("meta")
         if not isinstance(meta, dict):
@@ -202,7 +202,7 @@ def native_teacher_payload(repo, row):
     fail("PUBLIC_TEACHER_SOURCE_UNSUPPORTED")
 
 
-def read_native_teacher_pairs(source, *, repo, revision, source_file, expected_sha, start=0, limit=100):
+def read_native_teacher_pairs(source, *, repo, revision, source_file, expected_sha, start=0, limit=100, indices=None):
     """Read an exact range directly from a completed, previously located original.
 
     The caller supplies the verified source digest and existing owner selection.
@@ -215,33 +215,136 @@ def read_native_teacher_pairs(source, *, repo, revision, source_file, expected_s
         fail("PUBLIC_TEACHER_SOURCE_INVALID")
     if type(start) is not int or start < 0 or type(limit) is not int or not 1 <= limit <= 1000:
         fail("PUBLIC_INTAKE_RANGE_INVALID")
+    if indices is not None and (not isinstance(indices, (tuple, list)) or not 1 <= len(indices) <= 1000 or any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != len(indices)):
+        fail("PUBLIC_INTAKE_RANGE_INVALID")
     if not isinstance(expected_sha, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha):
         fail("PUBLIC_INTAKE_SOURCE_HASH_INVALID")
     source = Path(source)
     if source.is_symlink() or not source.is_file() or source.name != Path(source_file).name:
         fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    before = source.stat()
     if file_sha(source) != expected_sha:
         fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
-    before = source.stat()
+    wanted = set(indices) if indices is not None else None
+    def selected(rows):
+        if wanted is None:
+            return list(enumerate(islice(rows, start, start + limit), start))
+        return [(i, row) for i, row in enumerate(islice(rows, max(wanted)+1)) if i in wanted]
     if source_file.endswith(".csv"):
         csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
-        with source.open("r", encoding="utf-8", newline="") as stream:
-            reader = csv.DictReader(stream)
-            rows = list(islice(reader, start, start + limit))
+        with source.open("r", encoding="utf-8-sig", newline="") as stream:
+            rows = selected(csv.DictReader(stream))
     else:
         opener = gzip.open if source_file.endswith(".gz") else open
         with opener(source, "rb") as stream:
-            rows = [parse(line) for line in islice(stream, start, start + limit)]
+            rows = [(i, parse(line)) for i, line in selected(stream)]
     after = source.stat()
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
         fail("PUBLIC_INTAKE_SOURCE_CHANGED")
     result = []
-    for index, row in enumerate(rows, start):
+    for index, row in rows:
         payload = native_teacher_payload(repo, row)
         result.append({"source_locator": {"repo": repo, "revision": revision,
                        "file": source_file, "file_sha256": expected_sha,
                        "row_index": index, "source_row_sha256": sha(encoded(row)),
                        "split": "train"}, "original": row, "payload": payload})
+    return result
+
+
+NATIVE_PAIR_PROVENANCE = "public_teacher_native_reference"
+NATIVE_PAIR_LICENSES = {
+    "Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500": "apache-2.0",
+    "Jackrong/DeepSeek-V4-Distill-8000x": "mit",
+}
+
+
+def native_source_path(root, relative_path):
+    base = (Path(root).parent / "deep-qwen-public-datasets").resolve(strict=True)
+    if not isinstance(relative_path, str) or "\\" in relative_path:
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    rel = Path(relative_path)
+    if rel.is_absolute() or rel.as_posix() != relative_path or ".." in rel.parts or not rel.parts:
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    source = base / rel
+    if source.resolve(strict=True) != source or not source.is_file():
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    return source
+
+
+def register_native_teacher_range(root, source, *, repo, revision, source_file, expected_sha, start=0, limit=100):
+    """Register only original locators and the existing family index in KB.
+
+    No derived teacher-answer file or archive is created. The existing KB
+    archive contains candidate metadata and the exact original question used
+    for its existing prompt index; the answer is read directly at supply time.
+    """
+    from learning_asset_original_intake import build_generic
+    from learning_asset_store import _register_raw
+    if repo not in NATIVE_PAIR_LICENSES:
+        fail("PUBLIC_TEACHER_PAIR_ENCODER_UNAVAILABLE")
+    base = (Path(root).parent / "deep-qwen-public-datasets").resolve(strict=True)
+    source = Path(source).absolute()
+    relative_path = source.relative_to(base).as_posix()
+    if native_source_path(root, relative_path) != source:
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    records = read_native_teacher_pairs(source, repo=repo, revision=revision,
+        source_file=source_file, expected_sha=expected_sha, start=start, limit=limit)
+    if not records:
+        fail("PUBLIC_INTAKE_EMPTY_RANGE")
+    url = f"https://huggingface.co/datasets/{repo}/tree/{revision}"
+    license_id = NATIVE_PAIR_LICENSES[repo]
+    rows = []
+    for rec in records:
+        locator = rec["source_locator"]
+        payload = rec["payload"]
+        if not re.search(r"(?:^|[/._-])deepseek(?:$|[/._-])", payload["teacher_model"], re.I):
+            fail("PUBLIC_TEACHER_MODEL_NOT_DECLARED")
+        rows.append({"id": "native-" + sha(encoded(locator)),
+                     "instruction": payload["messages"][0]["content"], "context": "",
+                     "source_urls": [url], "license": license_id, "provenance": NATIVE_PAIR_PROVENANCE,
+                     "verification_status": "candidate_original_unverified", "native_source": locator,
+                     "native_relative_path": relative_path, "teacher_model": payload["teacher_model"]})
+    raw = b"".join(encoded(row) + b"\n" for row in rows)
+    source_id = "public-native-" + sha(repo.encode())[:24]
+    evidence = encoded({"source_id": source_id, "url": url, "license": license_id, "repo": repo,
+                        "version": revision, "provenance": "public_dataset_card_claim",
+                        "verification": "source_claim_not_rights_grant"}) + b"\n"
+    members = {"train.jsonl": raw, "sources.jsonl": evidence}
+    descriptors = {name: {"role": "training_sft" if name=="train.jsonl" else "sources",
+                         "source_id": source_id, "sha256": sha(data), "bytes": len(data),
+                         "count": len(rows) if name=="train.jsonl" else 1,
+                         "lineage_sha256": [expected_sha]} for name,data in members.items()}
+    version = "1.20261203." + str(int(sha(raw)[:24],16))
+    archive = build_generic(version, descriptors, members)
+    receipt = _register_raw(root, archive, sha(archive))
+    return {"receipt": receipt, "asset_ids": [f"original-v{version}:{row['id']}" for row in rows],
+            "next_index": start+len(rows), "candidate_only": True}
+
+
+def read_native_registered_pairs(root, stored_rows):
+    """Read selected native originals once per source; verify the exact row."""
+    from collections import defaultdict
+    groups = defaultdict(list)
+    for aid, row in stored_rows.items():
+        if row.get("provenance") != NATIVE_PAIR_PROVENANCE:
+            continue
+        loc = row["native_source"]
+        key = (row["native_relative_path"], loc["repo"], loc["revision"], loc["file"], loc["file_sha256"])
+        groups[key].append((aid, row))
+    result = {}
+    for (relative, repo, rev, file, digest), items in groups.items():
+        wanted = sorted({row["native_source"]["row_index"] for _,row in items})
+        records = read_native_teacher_pairs(native_source_path(root,relative), repo=repo, revision=rev,
+                                             source_file=file, expected_sha=digest, indices=wanted)
+        indexed = {r["source_locator"]["row_index"]: r for r in records}
+        for aid, row in items:
+            loc = row["native_source"]
+            found = indexed.get(loc["row_index"])
+            if (found is None or found["source_locator"] != loc or
+                found["payload"].get("teacher_model") != row["teacher_model"] or
+                found["payload"].get("messages",[{}])[0] != {"role":"user","content":row["instruction"]}):
+                fail("PUBLIC_TEACHER_ORIGINAL_BINDING")
+            result[aid] = found
     return result
 
 

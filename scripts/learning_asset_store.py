@@ -1357,8 +1357,12 @@ def _teacher_replay_retained(rows,permitted):
     # The parent IDs are obtained only by the existing consumed-snapshot
     # validator, not by a caller or a row's own provenance label.
     def taught(row):
-        return (row.get("teacher_model")=="deepseek/deepseek-v4.1-flash-1017"
+        return ((row.get("teacher_model")=="deepseek/deepseek-v4.1-flash-1017"
                 and row.get("provenance")!="local_independently_verified")
+                or (row.get("provenance")=="public_teacher_original_verified"
+                    and row.get("record_kind")=="NATIVE_TEACHER_PAIR"
+                    and isinstance(row.get("teacher_model"),str)
+                    and re.search(r"(?:^|[/._-])deepseek(?:$|[/._-])",row["teacher_model"],re.I) is not None))
     new=[row for row in rows if row["source_asset_id"] not in permitted]
     if not new or not all(taught(row) for row in new):
         fail("LEARNING_FORMAL_TEACHER_ONLY_REQUIRED")
@@ -1880,6 +1884,23 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
     return readers
 
 
+def _bind_native_teacher_formal_row(stored,row,native):
+    """Exact original binding; the independent owner still supplies PASS."""
+    pointer=stored["local_review_only"]
+    if native is None:
+        fail("LEARNING_PUBLIC_TEACHER_ORIGINAL_UNAVAILABLE")
+    if (row.get("provenance")!="public_teacher_original_verified"
+            or row.get("record_kind")!="NATIVE_TEACHER_PAIR"
+            or row.get("native_source")!=native["source_locator"]
+            or row.get("native_source")!=pointer["native_source"]
+            or row.get("teacher_model")!=native["payload"]["teacher_model"]
+            or row.get("messages")!=native["payload"]["messages"]
+            or row.get("assistant_targets")!=[1]
+            or row.get("prompt_digest")!=sha(_dump(row["messages"][:1]).encode())
+            or row.get("output_digest")!=sha(_dump(row["messages"][1:]).encode())):
+        fail("LEARNING_PUBLIC_TEACHER_ORIGINAL_BINDING")
+
+
 def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, target_model,
                                    evaluation_snapshot_sha256, policy_revision,
                                    read_rights, read_verified_row, normalize_rows, dev_holdout_digest=None, full_replay=None, teacher_only=False):
@@ -1927,6 +1948,8 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
             if aid in wanted:lines[aid]=line
         _audit_all(db,collect,active_only=True,on_train_row=capture,on_dev_fingerprints=fingerprints.update)
         _snapshot_candidate_groups(db,verified_records=all_records)
+        from learning_asset_public_intake import read_native_registered_pairs, NATIVE_PAIR_PROVENANCE
+        native=read_native_registered_pairs(root,{aid:_json(lines[aid]) for aid in ids if aid in lines})
         rows=[];rights=[];proofs=[];identities=set();families=set()
         for aid in ids:
             stored=_candidate_from_snapshot(db,aid,True,lines,records)
@@ -1982,9 +2005,12 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
                 fail("LEARNING_FORMAL_TRAINER_HASH")
             if row.get("teacher_model") is None and ("teacher_model" not in row or row.get("provenance")!="local_independently_verified"):
                 fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
-            if row.get("teacher_model") is not None and row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017":
-                fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
-            _bind_case_teacher_formal_row(stored,row)
+            if stored["local_review_only"].get("provenance")==NATIVE_PAIR_PROVENANCE:
+                _bind_native_teacher_formal_row(stored,row,native.get(aid))
+            else:
+                if row.get("provenance")=="public_teacher_original_verified" or (row.get("teacher_model") is not None and row.get("teacher_model")!="deepseek/deepseek-v4.1-flash-1017"):
+                    fail("LEARNING_FORMAL_TRAINER_PROVENANCE")
+                _bind_case_teacher_formal_row(stored,row)
             _check_dev_label_leak(row.get("messages",[]),fingerprints)
             rows.append(_json(_dump(row).encode()));rights.append(decision);proofs.append(_json(_dump(proof).encode()))
         # The pinned existing Core adapter computes its own canonical
@@ -2180,7 +2206,7 @@ def _project_original_review(stored, asset_id):
     data={}
     for key in ("instruction","context"):
         value=row.get(key)
-        if not isinstance(value,str) or not value.strip():
+        if not isinstance(value,str) or (not value.strip() and not (key=="context" and value=="" and row.get("provenance")=="public_teacher_native_reference")):
             fail("LEARNING_ORIGINAL_REVIEW_FIELD_INVALID")
         data[key]=value
     if sha(_prompt(data["instruction"]).encode())!=p["prompt_sha256"]:

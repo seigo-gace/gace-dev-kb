@@ -58,6 +58,40 @@ class NativeTeacherTests(unittest.TestCase):
                 with self.assertRaises(LearningAssetContractError):
                     public.read_native_teacher_pairs(source, **{**kwargs, "expected_sha": "0"*64})
 
+    def test_existing_kb_indexes_locator_not_teacher_answer(self):
+        import learning_asset_store as store
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)/"G-ACE-KB"
+            (root/"data").mkdir(parents=True)
+            repo,(rev,file)=next(iter(public.NATIVE_TEACHER_SOURCES.items()))
+            source=root.parent/"deep-qwen-public-datasets"/repo/rev/file
+            source.parent.mkdir(parents=True)
+            original={"user":"  exact question  ","assistant":"\n<think>reasoning</think>\nanswer  ","model":"deepseek-v4"}
+            with source.open("w",encoding="utf-8",newline="") as f:
+                w=csv.DictWriter(f,fieldnames=list(original));w.writeheader();w.writerow(original)
+            before=source.read_bytes()
+            kwargs=dict(repo=repo,revision=rev,source_file=file,expected_sha=public.file_sha(source))
+            registered=public.register_native_teacher_range(root,source,**kwargs)
+            aid=registered["asset_ids"][0]
+            stored=store.get_candidate(root,aid,include_local_review_payload=True)
+            pointer=stored["local_review_only"]
+            self.assertNotIn(original["assistant"],json.dumps(pointer))
+            self.assertEqual(pointer["instruction"],original["user"])
+            native=public.read_native_registered_pairs(root,{aid:pointer})[aid]
+            self.assertEqual(native["original"],original)
+            review=store.get_original_review_batch(root,[aid])[0]
+            self.assertEqual(review["review_input"]["instruction"],original["user"])
+            self.assertEqual(review["review_input"]["context"],"")
+            row={"provenance":"public_teacher_original_verified","record_kind":"NATIVE_TEACHER_PAIR",
+                 "native_source":native["source_locator"],"teacher_model":original["model"],
+                 "messages":native["payload"]["messages"],"assistant_targets":[1]}
+            row["prompt_digest"]=store.sha(store._dump(row["messages"][:1]).encode())
+            row["output_digest"]=store.sha(store._dump(row["messages"][1:]).encode())
+            store._bind_native_teacher_formal_row(stored,row,native)
+            with self.assertRaisesRegex(LearningAssetContractError,"ORIGINAL_BINDING"):
+                store._bind_native_teacher_formal_row(stored,{**row,"messages":[row["messages"][0],{"role":"assistant","content":"short"}]},native)
+            self.assertEqual(source.read_bytes(),before)
+
     def test_conflicting_representations_are_not_rewritten(self):
         row = {"input": "q", "output": "full answer", "conversations": [
             {"from": "user", "value": "q"}, {"from": "assistant", "value": "short"}],

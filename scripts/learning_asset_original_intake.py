@@ -152,7 +152,7 @@ def _generic_manifest(version, descriptors, members, *, on_record=None):
             count=index
             normalized=None;prompt_digest=None
             if kind in {"sft","recovery"}:
-                if not isinstance(row.get("instruction"),str) or not row["instruction"].strip() or not isinstance(row.get("context"),str) or not row["context"].strip():
+                if not isinstance(row.get("instruction"),str) or not row["instruction"].strip() or not isinstance(row.get("context"),str) or (not row["context"].strip() and not (row.get("provenance")=="public_teacher_native_reference" and row["context"]=="" and isinstance(row.get("native_source"),dict))):
                     fail("ORIGINAL_MANIFEST_REVIEW_FIELDS")
                 normalized=" ".join(row["instruction"].casefold().split())
                 prompt_digest=sha(normalized.encode());groups.add(prompt_digest)
