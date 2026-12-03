@@ -118,6 +118,27 @@ class NativeTeacherTests(unittest.TestCase):
             self.assertFalse(packet["paid_execution_authorized"])
             self.assertFalse(packet["training_execution_authorized"])
 
+    def test_native_plan_covers_all_pairs_and_preserves_same_model_predecessors(self):
+        import learning_asset_store as store
+        catalog=[{"asset_id":"pair-"+str(i)} for i in range(5)]
+        models=[{"target_model":m,"dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}
+                for m in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")]
+        plan=store.build_native_training_plan(catalog,models,2)
+        self.assertEqual(plan,store.build_native_training_plan(catalog,models,2))
+        queue=plan["queue"]
+        self.assertEqual(len(queue),6)
+        for model in models:
+            rows=[x for x in queue if x["target_model"]==model["target_model"]]
+            self.assertEqual([aid for x in rows for aid in plan["asset_ids_by_version"][x["dataset_version"]]],
+                             [x["asset_id"] for x in catalog])
+            self.assertIsNone(rows[0]["previous_version"])
+            self.assertEqual(rows[1]["previous_version"],rows[0]["dataset_version"])
+        self.assertEqual(store.next_native_training([],lambda:queue),queue[0])
+        self.assertEqual(store.next_native_training([queue[0]["dataset_version"]],lambda:queue),queue[1])
+        broken=[dict(x) for x in queue];broken[1]["previous_version"]=None
+        with self.assertRaisesRegex(LearningAssetContractError,"PREDECESSOR_INVALID"):
+            store.next_native_training([],lambda:broken)
+
     def test_conflicting_representations_are_not_rewritten(self):
         row = {"input": "q", "output": "full answer", "conversations": [
             {"from": "user", "value": "q"}, {"from": "assistant", "value": "short"}],

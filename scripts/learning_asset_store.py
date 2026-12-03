@@ -1929,6 +1929,37 @@ def read_native_training_catalog(root):
     return sorted(items,key=lambda x:(x["source"]["repo"],x["source"]["revision"],x["source"]["file"],x["source"]["row_index"]))
 
 
+def build_native_training_plan(catalog,model_plans,batch_size):
+    """Deterministic full-coverage selection, not a rights grant or verifier.
+    The existing physical owner supplies per-model DEV and reservation bindings.
+    Each later batch points to the immediately preceding same-model run.
+    """
+    if (not isinstance(catalog,list) or not catalog or
+            type(batch_size) is not int or not 1<=batch_size<=128 or
+            not isinstance(model_plans,list) or not model_plans):
+        fail("LEARNING_NATIVE_PLAN_INVALID")
+    ids=[item["asset_id"] for item in catalog]
+    if len(ids)!=len(set(ids)):fail("LEARNING_NATIVE_PLAN_DUPLICATE")
+    for aid in ids:_id(aid)
+    queue=[];selection={};models=set()
+    for plan in model_plans:
+        if (not isinstance(plan,dict) or set(plan)!={"target_model","dev_holdout_digest","memory_reservation_bytes"} or
+                plan["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or
+                plan["target_model"] in models or
+                not isinstance(plan["dev_holdout_digest"],str) or not re.fullmatch("[a-f0-9]{64}",plan["dev_holdout_digest"]) or
+                type(plan["memory_reservation_bytes"]) is not int or not 0<plan["memory_reservation_bytes"]<34*1024**3):
+            fail("LEARNING_NATIVE_PLAN_INVALID")
+        models.add(plan["target_model"])
+        previous=None
+        for offset in range(0,len(ids),batch_size):
+            batch=ids[offset:offset+batch_size]
+            version="native-"+sha(_dump([plan,previous,batch]).encode())[:48]
+            queue.append({**plan,"dataset_version":version,"previous_version":previous})
+            selection[version]=batch
+            previous=version
+    return {"queue":queue,"asset_ids_by_version":selection}
+
+
 def next_native_training(completed,read_queue):
     """Return only a pinned owner's next original-teacher batch descriptor.
     The ordinary formal readers still independently admit every row and DEV.
@@ -1940,9 +1971,9 @@ def next_native_training(completed,read_queue):
     queue=_json(_dump(read_queue()).encode())
     if not isinstance(queue,list):fail("LEARNING_NATIVE_QUEUE_INVALID")
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
-    seen=set()
+    seen=set();previous_by_model={}
     for entry in queue:
-        if (not isinstance(entry,dict) or set(entry)!=fields or
+        if (not isinstance(entry,dict) or set(entry) not in (fields,fields|{"previous_version"}) or
             entry["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or
             not isinstance(entry["dev_holdout_digest"],str) or
             not re.fullmatch("[a-f0-9]{64}",entry["dev_holdout_digest"]) or
@@ -1950,10 +1981,15 @@ def next_native_training(completed,read_queue):
             not 0<entry["memory_reservation_bytes"]<34*1024**3):
             fail("LEARNING_NATIVE_QUEUE_INVALID")
         _id(entry["dataset_version"])
+        model=entry["target_model"]
+        if entry.get("previous_version")!=previous_by_model.get(model):
+            fail("LEARNING_NATIVE_QUEUE_PREDECESSOR_INVALID")
+        previous_by_model[model]=entry["dataset_version"]
         if entry["dataset_version"] in seen:fail("LEARNING_NATIVE_QUEUE_INVALID")
         seen.add(entry["dataset_version"])
     if _json(_dump(read_queue()).encode())!=queue:fail("LEARNING_NATIVE_QUEUE_CHANGED")
-    return next((entry for entry in queue if entry["dataset_version"] not in completed),None)
+    return next((entry for entry in queue if entry["dataset_version"] not in completed and
+                 (entry.get("previous_version") is None or entry["previous_version"] in completed)),None)
 
 
 def project_native_teacher_formal_row(stored,context,model_format,proof,native):
