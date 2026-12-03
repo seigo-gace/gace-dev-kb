@@ -1,6 +1,6 @@
 import sys,unittest,pathlib
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"scripts"))
-from learning_asset_store import compose_direct_native_owner,sha,_dump
+from learning_asset_store import compose_direct_native_owner,build_direct_native_training_plan,sha,_dump
 from learning_asset_public_intake import NATIVE_TEACHER_SOURCES
 class DirectNativeOwnerTests(unittest.TestCase):
     def test_existing_owner_selection_from_file_ranges(self):
@@ -21,3 +21,16 @@ class DirectNativeOwnerTests(unittest.TestCase):
             self.assertEqual(owner["read_independent_dev"](v,dd)["rows"],rows)
         self.assertIs(owner["read_rights"],legacy["read_rights"])
         self.assertEqual(owner["read_selection"]({"dataset_version":"legacy"}),{"legacy":True})
+
+    def test_invalid_model_plans_do_not_report_an_empty_or_partial_queue(self):
+        from learning_asset_contract import LearningAssetContractError
+        repo,(rev,file)=next(iter(NATIVE_TEACHER_SOURCES.items()))
+        sources=[{"repo":repo,"revision":rev,"file":file,"file_sha256":"c"*64,"row_count":3}]
+        plan={"target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"d"*64,
+              "memory_reservation_bytes":24*1024**3}
+        for plans in ([],None,[plan,plan],[{**plan,"dev_holdout_digest":"bad"}],
+                      [{**plan,"memory_reservation_bytes":34*1024**3}]):
+            with self.subTest(plans=plans),self.assertRaises(LearningAssetContractError):
+                build_direct_native_training_plan(sources,plans,2)
+        valid=build_direct_native_training_plan(sources,[plan],2)
+        self.assertEqual(len(valid["queue"]),2)

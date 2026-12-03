@@ -2111,6 +2111,19 @@ def build_direct_native_training_plan(sources,model_plans,batch_size):
     from learning_asset_public_intake import DIRECT_NATIVE_LICENSES,NATIVE_TEACHER_SOURCES
     if not isinstance(sources,list) or not sources or type(batch_size) is not int or not 1<=batch_size<=128:
         fail("LEARNING_NATIVE_PLAN_INVALID")
+    if not isinstance(model_plans,list) or not model_plans:
+        fail("LEARNING_NATIVE_PLAN_INVALID")
+    models=set()
+    for plan in model_plans:
+        if (not isinstance(plan,dict) or set(plan)!={"target_model","dev_holdout_digest","memory_reservation_bytes"}
+                or plan["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")
+                or plan["target_model"] in models
+                or not isinstance(plan["dev_holdout_digest"],str)
+                or not re.fullmatch(r"[a-f0-9]{64}",plan["dev_holdout_digest"])
+                or type(plan["memory_reservation_bytes"]) is not int
+                or not 0<plan["memory_reservation_bytes"]<34*1024**3):
+            fail("LEARNING_NATIVE_PLAN_INVALID")
+        models.add(plan["target_model"])
     queue=[];selection={};seen=set()
     for source in sources:
         if (not isinstance(source,dict) or set(source)!={"repo","revision","file","file_sha256","row_count"}
