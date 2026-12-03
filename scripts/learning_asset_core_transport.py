@@ -59,13 +59,25 @@ def read_frame(stream, *, allow_eof=False):
     return result
 
 
-def write_frame(stream, value):
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
-                     separators=(",", ":"), allow_nan=False).encode() + b"\n"
+# Only read operations can report a definite size rejection after composing
+# a result. Mutation outcomes must not be represented as a safe denial.
+READ_ONLY_SIZE_ERRORS = ("read_authorized_verified_batch", "read_dev_holdout")
+
+
+def encode_frame(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False).encode() + b"\n"
+
+
+def write_encoded_frame(stream, raw):
     if len(raw) > MAX_FRAME:
         fail("LEARNING_CORE_FRAME_TOO_LARGE")
     stream.write(raw)
     stream.flush()
+
+
+def write_frame(stream, value):
+    write_encoded_frame(stream, encode_frame(value))
 
 
 def pinned_source(root, expected):
@@ -344,8 +356,12 @@ class CoreSession:
             try:
                 result = self.call(request["op"], request["args"])
                 reply = {"schema": SCHEMA, "id": ident, "ok": True, "result": result}
-                # Validate serialization before writing anything to the stream.
-                json.dumps(reply, allow_nan=False)
+                # Serialize the exact wire envelope once. A size rejection
+                # on a read is definite and leaves the peer usable; an
+                # oversized mutation reply retains the old unknown outcome.
+                raw = encode_frame(reply)
+                if len(raw) > MAX_FRAME and request["op"] in READ_ONLY_SIZE_ERRORS:
+                    fail("LEARNING_CORE_FRAME_TOO_LARGE")
             except Exception as exc:
                 # Keep only stable diagnostic codes, never row content or credentials.
                 code=str(exc) if isinstance(exc, LearningAssetContractError) else type(exc).__name__
@@ -356,11 +372,15 @@ class CoreSession:
                      and code in ("CASE_EVAL_USER_WORK_ACTIVE","CASE_EVAL_INDEPENDENT_REVIEWER_UNAVAILABLE"))
                     or (request["op"] in ("read_case_teacher_rubric","evaluate_case_teacher_candidate")
                         and code == "CASE_EVAL_RUBRIC_NOT_AVAILABLE"))
+                capacity = (isinstance(exc, LearningAssetContractError)
+                            and code == "LEARNING_CORE_FRAME_TOO_LARGE"
+                            and request["op"] in READ_ONLY_SIZE_ERRORS)
                 reply = {"schema": SCHEMA, "id": ident, "ok": False,
-                         "error": code if busy else "OWNER_DENIED"}
+                         "error": "FRAME_TOO_LARGE" if capacity else code if busy else "OWNER_DENIED"}
+                raw = encode_frame(reply)
             finally:
                 self.normalizer = None
-            write_frame(sink, reply)
+            write_encoded_frame(sink, raw)
 
 
 def connect(root, *, authority_sha256=None, probe=False):

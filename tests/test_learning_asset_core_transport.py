@@ -10,6 +10,44 @@ from learning_asset_contract import LearningAssetContractError
 
 
 class CoreTransportTests(unittest.TestCase):
+    def test_read_capacity_rejection_preserves_session_and_mutation_stays_unknown(self):
+        def run(op, args, *, expect_disconnect=False):
+            source, sink = io.BytesIO(), io.BytesIO()
+            transport.write_frame(source, {"schema": transport.SCHEMA, "state": "READY"})
+            transport.write_frame(source, {"schema": transport.SCHEMA, "id": "a"*32,
+                                           "op": op, "args": args})
+            transport.write_frame(source, {"schema": transport.SCHEMA, "id": "b"*32,
+                                           "op": "probe", "args": []})
+            source.seek(0)
+            session = transport.CoreSession(pathlib.Path("."))
+            with patch.object(transport, "MAX_FRAME", 512), patch.object(session, "call",
+                    side_effect=[{"rows": ["日本語"*300]}, {"state": "READY"}]):
+                if expect_disconnect:
+                    with self.assertRaisesRegex(LearningAssetContractError, "FRAME_TOO_LARGE"):
+                        session.serve(source, sink)
+                    self.assertEqual(sink.getvalue(), b"")
+                else:
+                    session.serve(source, sink)
+                    sink.seek(0)
+                    self.assertEqual(transport.read_frame(sink), {"schema": transport.SCHEMA,
+                        "id": "a"*32, "ok": False, "error": "FRAME_TOO_LARGE"})
+                    self.assertEqual(transport.read_frame(sink)["result"], {"state": "READY"})
+            self.assertIsNone(session.normalizer)
+        run("read_authorized_verified_batch", [{}])
+        run("read_dev_holdout", ["v", "digest"])
+        run("record_kb_consumption", [{}, {}], expect_disconnect=True)
+
+    def test_encoded_wire_is_exact_utf8_and_includes_envelope(self):
+        value = {"z": ["日本語"], "a": 1}
+        raw = transport.encode_frame(value)
+        self.assertEqual(raw, '{"a":1,"z":["日本語"]}\n'.encode())
+        with patch.object(transport, "MAX_FRAME", len(raw)-1):
+            with self.assertRaisesRegex(LearningAssetContractError, "FRAME_TOO_LARGE"):
+                transport.write_frame(io.BytesIO(), value)
+        with patch.object(transport, "MAX_FRAME", len(raw)):
+            sink = io.BytesIO(); transport.write_frame(sink, value)
+            self.assertEqual(sink.getvalue(), raw)
+
     def test_direct_teacher_owner_does_not_require_legacy_coverage_callback(self):
         source=b"def read_selection(*a): return None\ndef read_rights(*a): return None\ndef read_verified_row(*a): return None\ndef read_independent_dev(*a): return None\n"
         with patch.object(transport,"pinned_source",return_value=(pathlib.Path("authority.py"),source)):
