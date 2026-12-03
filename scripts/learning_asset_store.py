@@ -1756,16 +1756,14 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
     return {**body,"input_digest":sha(_dump(body).encode())}
 
 
-def read_direct_original_batch(root,selection,*,read_rights,normalize_rows):
-    """Authorize one original source, not thousands of registered KB rows.
-    The existing authenticated rights owner must return the exact source grant.
-    """
+def direct_source_right(root,source,model,purpose,read_rights):
     import time
-    from learning_asset_public_intake import read_direct_native_training_range
-    version=selection["dataset_version"];model=selection["target_model"];source=selection["direct_source"]
     binding={"schema":"gace.native-source-rights-binding/v1","source":
              {k:source[k] for k in ("repo","revision","file","file_sha256")},
-             "target_model":model,"purpose":"local_learning"}
+             "target_model":model,"purpose":purpose}
+    if purpose=="external_teacher_transmission":
+        binding["provider"]="deepseek/deepseek-v4.1-flash-1017"
+    elif purpose!="local_learning":fail("LEARNING_DIRECT_SOURCE_RIGHT_DENIED")
     grant=_json(_dump(read_rights(binding)).encode())
     def validate(value):
         fields={"schema","binding","receipt_id","owner_id","evidence_sha256","issued_at","expires_at","revocation_state","decision"}
@@ -1778,6 +1776,53 @@ def read_direct_original_batch(root,selection,*,read_rights,normalize_rows):
         _id(value["receipt_id"]);_id(value["owner_id"])
         if value["owner_id"] in ("self","anonymous","teacher_model"):fail("LEARNING_DIRECT_SOURCE_RIGHT_DENIED")
     validate(grant)
+    return grant
+
+
+def direct_original_review(row):
+    source=row["source_locator"];case="native-"+sha(_dump(source).encode())
+    body={"schema":"gace.direct-native-review/v1","asset_id":case,"case_id":case,
+          "dataset_version":row["dataset_version"],"source_sha256":source["source_row_sha256"],
+          "archive_sha256":source["file_sha256"],
+          "example_group_id":"prompt:"+sha(_dump(row["messages"][0]["content"]).encode()),
+          "kind":"sft","review_input":{"instruction":row["messages"][0]["content"],"context":""},
+          "authority":"DIRECT_ORIGINAL_READ_ONLY","execution_authorized":False}
+    return {**body,"review_sha256":sha(_dump(body).encode())}
+
+
+def read_direct_teacher_case_input(root,model,version,case_id,review_digest,dev_digest,*,read_selection,read_rights):
+    from learning_asset_public_intake import read_direct_native_training_range
+    if not version.startswith("direct-native-"):fail("LEARNING_DIRECT_SOURCE_BINDING_INVALID")
+    request={"dataset_version":version,"target_model":model,"dev_holdout_digest":dev_digest}
+    selection=_json(_dump(read_selection(request)).encode())
+    if (selection.get("dataset_version")!=version or selection.get("target_model")!=model
+            or not isinstance(selection.get("direct_source"),dict)):fail("LEARNING_DIRECT_SOURCE_BINDING_INVALID")
+    source=selection["direct_source"]
+    grant=direct_source_right(root,source,model,"external_teacher_transmission",read_rights)
+    rows=read_direct_native_training_range(root,source,dataset_version=version,target_model=model)
+    matches=[row for row in rows if direct_original_review(row)["case_id"]==case_id]
+    if len(matches)!=1:fail("LEARNING_DIRECT_SOURCE_BINDING_INVALID")
+    row=matches[0];review=direct_original_review(row)
+    if review["review_sha256"]!=review_digest:fail("LEARNING_DIRECT_SOURCE_BINDING_INVALID")
+    reference={"source":row["source_locator"],"teacher_model":row["teacher_model"],
+               "answer":row["messages"][1]["content"]}
+    reference["reference_sha256"]=sha(_dump(reference).encode())
+    if read_selection(request)!=selection or direct_source_right(root,source,model,"external_teacher_transmission",read_rights)!=grant:
+        fail("LEARNING_FORMAL_RIGHTS_CHANGED")
+    body={"schema":"gace.kb.teacher-case-input/v1","source":review,"source_rights_receipt":grant,
+          "provider":"deepseek/deepseek-v4.1-flash-1017","target_model":model,
+          "paid_execution_authorized":False,"training_execution_authorized":False,"teacher_reference":reference}
+    return {**body,"input_digest":sha(_dump(body).encode())}
+
+
+def read_direct_original_batch(root,selection,*,read_rights,normalize_rows):
+    """Authorize one original source, not thousands of registered KB rows.
+    The existing authenticated rights owner must return the exact source grant.
+    """
+    import time
+    from learning_asset_public_intake import read_direct_native_training_range
+    version=selection["dataset_version"];model=selection["target_model"];source=selection["direct_source"]
+    grant=direct_source_right(root,source,model,"local_learning",read_rights)
     rows=read_direct_native_training_range(root,source,dataset_version=version,target_model=model)
     normalized=normalize_rows(_json(_dump(rows).encode()),model)
     if not isinstance(normalized,list) or len(normalized)!=len(rows):
@@ -1788,8 +1833,7 @@ def read_direct_original_batch(root,selection,*,read_rights,normalize_rows):
             or item[1]!=sha(_dump(row).encode()) or item[2]!=row["messages"]
             or not isinstance(item[3],dict) or item[3].get("direct_original") is not True):
             fail("LEARNING_FORMAL_NORMALIZER_BINDING")
-    current=read_rights(binding)
-    validate(current)
+    current=direct_source_right(root,source,model,"local_learning",read_rights)
     if current!=grant:fail("LEARNING_FORMAL_RIGHTS_CHANGED")
     return {"dataset_version":version,"dataset_digest":sha(_dump(normalized).encode()),
             "rights_receipt_sha256":sha(_dump([grant]).encode()),"rows":rows}
@@ -1936,6 +1980,8 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
     readers={"prepare_formal_batch":prepare,"read_authorized_verified_batch":batch,"read_dev_holdout":dev,
              "record_kb_consumption":record,"read_kb_consumption":read_ack,
              "read_auto_coverage":coverage,
+             "read_direct_teacher_case_input":lambda model,version,case,review,dev:read_direct_teacher_case_input(
+                 root,model,version,case,review,dev,read_selection=read_selection,read_rights=read_rights),
              "read_teacher_case_input":lambda model,asset,review:read_teacher_case_input(
                  root,target_model=model,asset_id=asset,review_sha256=review,read_rights=read_rights),
              "read_consumed_student_practice":lambda model,version,digest:read_consumed_student_practice(
