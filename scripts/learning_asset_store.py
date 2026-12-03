@@ -707,8 +707,11 @@ def _validate_case_teacher_packet(packet):
     source,initial,guidance,revision=(packet[k] for k in ("source","initial","teacher_guidance","revision"))
     if not all(isinstance(v,dict) for v in (source,initial,guidance,revision)):
         fail("LEARNING_CASE_TEACHER_PACKET_INVALID")
-    if (source.get("schema")!="gace.kb.original-candidate-review-input.v1"
-            or source.get("authority")!="CANDIDATE_REVIEW_ONLY" or source.get("execution_authorized") is not False
+    native=source.get("schema")=="gace.direct-native-review/v1"
+    if ((source.get("schema"),source.get("authority")) not in
+            (("gace.kb.original-candidate-review-input.v1","CANDIDATE_REVIEW_ONLY"),
+             ("gace.direct-native-review/v1","DIRECT_ORIGINAL_READ_ONLY"))
+            or source.get("execution_authorized") is not False
             or source.get("kind") not in ("sft","recovery")
             or source.get("review_sha256")!=_case_teacher_digest({k:v for k,v in source.items() if k!="review_sha256"})):
         fail("LEARNING_CASE_TEACHER_SOURCE_INVALID")
@@ -725,6 +728,19 @@ def _validate_case_teacher_packet(packet):
                 or record.get("result_digest")!=_case_teacher_digest({k:v for k,v in record.items() if k!="result_digest"})):
             fail("LEARNING_CASE_TEACHER_STUDENT_INVALID")
     base,rev=initial["binding"],revision["binding"]
+    if native:
+        version=source.get("dataset_version");weight=initial["weight_identity"]
+        if (source.get("kind")!="sft" or not isinstance(version,str) or not version.startswith("direct-native-")
+                or version.startswith("direct-native-decision-") or base.get("run_id")!=version
+                or base.get("dataset_version")!=version or source.get("asset_id")!=source.get("case_id")
+                or not re.fullmatch(r"native-[a-f0-9]{64}",source.get("case_id",""))
+                or weight!=revision["weight_identity"] or weight.get("schema")!="gace.ai-core.inference-weight/v1"
+                or weight.get("model_id")!=base.get("target_model")
+                or not isinstance(weight.get("training_run_id"),str)
+                or not weight["training_run_id"].startswith("direct-native-")
+                or weight["training_run_id"].startswith("direct-native-decision-")
+                or not all(_case_teacher_hash(weight.get(k)) for k in ("trained_binding_digest","artifact_sha256"))):
+            fail("LEARNING_CASE_TEACHER_NATIVE_WEIGHT_BINDING")
     identity=["case-guidance-v1",initial["result_digest"]]
     if "recoach" in base:fail("LEARNING_CASE_TEACHER_TRAJECTORY_BINDING")
     if "recoach" in rev:
@@ -774,7 +790,44 @@ def _validate_case_teacher_verification(packet,proof,*,expected_decision="PASS")
         fail("LEARNING_CASE_TEACHER_VERIFIER_NOT_INDEPENDENT")
 
 
-def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric):
+def _check_case_source(root,source,model,read_rights,read_native_source):
+    if source.get("schema")=="gace.direct-native-review/v1":
+        if not callable(read_native_source) or read_native_source(source,model)!=source:
+            fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+        return
+    reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
+    if reviews!=[source]:fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+
+
+def read_native_education_source(root,source,model,*,read_selection,read_rights,read_queue):
+    """Re-read the exact original range via the existing pinned owner queue.
+    No registration, synthetic rubric, external send or new right is granted.
+    """
+    from learning_asset_public_intake import read_direct_native_training_range
+    if not all(callable(x) for x in (read_selection,read_rights,read_queue)):
+        fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
+    version=source.get("dataset_version")
+    queue=_json(_dump(read_queue()).encode())
+    next_native_training([],lambda:queue)
+    entries=[e for e in queue if e["dataset_version"]==version and e["target_model"]==model
+             and e.get("objective")!="decision-v1"]
+    if len(entries)!=1:fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+    request={"dataset_version":version,"target_model":model,"dev_holdout_digest":entries[0]["dev_holdout_digest"]}
+    selected=_json(_dump(read_selection(request)).encode())
+    if (selected.get("dataset_version")!=version or selected.get("target_model")!=model
+            or not isinstance(selected.get("direct_source"),dict)):
+        fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+    span=selected["direct_source"]
+    grant=direct_source_right(root,span,model,"local_learning",read_rights)
+    rows=read_direct_native_training_range(root,span,dataset_version=version,target_model=model)
+    matches=[direct_original_review(row) for row in rows if direct_original_review(row)["case_id"]==source.get("case_id")]
+    if (matches!=[source] or read_selection(request)!=selected or read_queue()!=queue
+            or direct_source_right(root,span,model,"local_learning",read_rights)!=grant):
+        fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+    return matches[0]
+
+
+def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric,read_native_source=None):
     """Independent owner rubric for the exact local teaching trajectory.
 
     A teacher's verification_criteria is not an independent rubric. This
@@ -798,8 +851,7 @@ def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric):
         source=reviews[0]
     else:
         source,model=_validate_case_teacher_packet(packet)
-        reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
-        if reviews!=[source]:fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+        _check_case_source(root,source,model,read_rights,read_native_source)
     # An explicit absence from the configured owner is a case-local wait.
     # Malformed, changed or unconfigured authority remains a hard denial.
     value=read_case_rubric(source["review_sha256"])
@@ -836,7 +888,7 @@ def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric):
     return rubric
 
 
-def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verification):
+def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verification,read_native_source=None):
     """Reuse the existing private owner and candidate archive for general KB cases.
 
     The pinned independent verifier must read actual evidence for this exact
@@ -849,11 +901,11 @@ def register_case_teacher_candidate(root,packet,*,read_rights,read_case_verifica
         fail("LEARNING_CASE_TEACHER_VERIFIER_NOT_CONNECTED")
     packet=_json(_dump(packet).encode())
     source,model=_validate_case_teacher_packet(packet)
-    reviews,_=_read_rights_bound_practice(root,[source["asset_id"]],model,read_rights)
-    if reviews!=[source]:
-        fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+    _check_case_source(root,source,model,read_rights,read_native_source)
     proof=_json(_dump(read_case_verification(_json(_dump(packet).encode()))).encode())
     _validate_case_teacher_verification(packet,proof)
+    if source.get("schema")=="gace.direct-native-review/v1":
+        _check_case_source(root,source,model,read_rights,read_native_source)
     # Preserve exact original task and the whole trajectory. Store the latter
     # as serialized private evidence so the label-free projection cannot
     # accidentally expose the initial/revised answers or teacher guidance.
@@ -980,7 +1032,7 @@ def _bind_case_teacher_formal_row(stored,row):
         fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
 
 
-def register_teacher_candidate(root: Path, packet, *, read_rights=None, read_case_verification=None):
+def register_teacher_candidate(root: Path, packet, *, read_rights=None, read_case_verification=None, read_native_source=None):
     """Intake one DQ synthetic, sandbox-bound candidate using the existing store.
 
     The authenticated Core owner supplies the original DQ bytes and its
@@ -991,7 +1043,8 @@ def register_teacher_candidate(root: Path, packet, *, read_rights=None, read_cas
     """
     if isinstance(packet,dict) and packet.get("schema") in ("gace.dq.teacher-candidate-return/v2","gace.dq.teacher-candidate-return/v3"):
         return register_case_teacher_candidate(root,packet,read_rights=read_rights,
-                                               read_case_verification=read_case_verification)
+                                               read_case_verification=read_case_verification,
+                                               read_native_source=read_native_source)
     from learning_asset_original_intake import build_generic
     if not isinstance(packet,dict) or set(packet)!={"schema","record_json","record_sha256","row"} or packet["schema"]!="gace.dq.teacher-candidate-return/v1":
         fail("LEARNING_TEACHER_RETURN_INVALID")

@@ -19,7 +19,7 @@ import types
 from learning_asset_contract import LearningAssetContractError
 
 from learning_asset_store import (create_formal_owner_readers, fail, register_teacher_candidate,
-    read_case_teacher_rubric, _validate_case_teacher_verification, _case_teacher_digest)
+    read_case_teacher_rubric, read_native_education_source, _validate_case_teacher_verification, _case_teacher_digest)
 
 SCHEMA = "gace.kb.owner-transport/v1"
 MAX_FRAME = 16 * 1024 * 1024
@@ -222,10 +222,14 @@ class CoreSession:
             callbacks["normalize_rows"] = self.normalize_rows
             self.readers = create_formal_owner_readers(root, read_owner_consumption=read_core,
                                                        teacher_only=teacher_only, **callbacks)
+            native_queue=callbacks.get("read_native_training_queue")
+            native_source=(lambda source,model:read_native_education_source(root,source,model,
+                read_selection=callbacks["read_selection"],read_rights=callbacks["read_rights"],
+                read_queue=native_queue)) if native_queue is not None else None
             if rubric_reader is not None:
                 def read_rubric(packet):
                     return read_case_teacher_rubric(root,packet,read_rights=callbacks["read_rights"],
-                                                   read_case_rubric=rubric_reader)
+                                                   read_case_rubric=rubric_reader,read_native_source=native_source)
                 self.readers["read_case_teacher_rubric"]=read_rubric
                 def read_feedback(packet):
                     rubric=read_rubric(packet)
@@ -258,7 +262,8 @@ class CoreSession:
                         fail("LEARNING_CASE_TEACHER_RUBRIC_CHANGED")
                     return proof
             self.readers["register_teacher_candidate"] = lambda packet: register_teacher_candidate(
-                root,packet,read_rights=callbacks.get("read_rights"),read_case_verification=case_verifier)
+                root,packet,read_rights=callbacks.get("read_rights"),read_case_verification=case_verifier,
+                read_native_source=native_source)
 
     def normalize_rows(self, rows, model):
         if self.normalizer is None:

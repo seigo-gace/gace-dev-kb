@@ -32,3 +32,57 @@ class DirectOriginalSourceTests(unittest.TestCase):
             self.assertEqual([r["source_locator"]["row_index"] for r in rows],[0,1,2])
             self.assertFalse(root.exists())
             self.assertEqual(path.read_bytes(),before)
+
+    def test_second_stage_reads_original_without_registering_source(self):
+        from learning_asset_store import direct_original_review,read_native_education_source,read_case_teacher_rubric
+        from learning_asset_contract import LearningAssetContractError
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)/"G-ACE-KB"
+            name,(revision,file)=next(iter(NATIVE_TEACHER_SOURCES.items()))
+            path=root.parent/"deep-qwen-public-datasets"/"DeepSeek-teacher"/"train"/name/revision/file
+            path.parent.mkdir(parents=True)
+            with path.open("w",encoding="utf-8",newline="") as stream:
+                writer=csv.DictWriter(stream,fieldnames=["user","assistant","model"])
+                writer.writeheader();writer.writerow({"user":"original exercise","assistant":"teacher reference","model":"deepseek-v4"})
+            before=path.read_bytes()
+            model="Qwen/Qwen3.5-4B"
+            source={"repo":name,"revision":revision,"file":file,"file_sha256":file_sha(path),"row_count":1}
+            plan=build_direct_native_training_plan([source],[{"target_model":model,"dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}],1)
+            version=plan["queue"][0]["dataset_version"];span=plan["direct_sources_by_version"][version]
+            rows=read_direct_native_training_range(root,span,dataset_version=version,target_model=model)
+            review=direct_original_review(rows[0])
+            now=int(time.time())
+            def rights(binding):
+                self.assertEqual(binding["purpose"],"local_learning")
+                return {"schema":"gace.rights-confirmation.v1","binding":binding,"owner_id":"fixture-owner","receipt_id":"fixture-receipt",
+                        "evidence_sha256":"b"*64,"issued_at":now-1,"expires_at":now+3600,"decision":"allowed","revocation_state":"not_revoked"}
+            def selection(req):
+                self.assertEqual(req,{"dataset_version":version,"target_model":model,"dev_holdout_digest":"a"*64})
+                return {"dataset_version":version,"target_model":model,"direct_source":span}
+            def read_source(value,target):
+                return read_native_education_source(root,value,target,read_selection=selection,read_rights=rights,read_queue=lambda:plan["queue"])
+            self.assertEqual(read_source(review,model),review)
+            binding={k:review[k] for k in ("asset_id","case_id","review_sha256","dataset_version")}
+            binding.update(run_id=version,target_model=model,prompt_sha256="c"*64)
+            weight={"schema":"gace.ai-core.inference-weight/v1","gate_model":"qwen35","model_id":model,"status":"NOT_VERIFIED",
+                    "training_run_id":version,"trained_binding_digest":"d"*64,"artifact_sha256":"e"*64}
+            common={"data_class":"LOCAL_ONLY","teacher_called":False,"training_execution_authorized":False,
+                    "quality_status":"NOT_INDEPENDENTLY_VERIFIED","finish_reason":"stop","weight_identity":weight}
+            def digest(value):return sha(_dump(value).encode())
+            def seal(value,key):return {**value,key:digest(value)}
+            initial=seal({**common,"schema":"gace.ai-core.student-practice-result/v1","binding":binding,"answer":"initial"},"result_digest")
+            guidance={"feedback":"fix","correction":"correct","verification_criteria":"verify"}
+            rev=seal({**common,"schema":"gace.ai-core.guided-student-practice/v1","case_specific_teacher_review":True,
+                "binding":{**binding,"baseline_result_digest":initial["result_digest"],"case_teacher_effect_id":"case-teacher-"+digest(["case-guidance-v1",initial["result_digest"]]),
+                "case_teacher_guidance_digest":digest(guidance),"teacher_receipt_digest":"f"*64},"answer":"revised"},"result_digest")
+            packet=seal({"schema":"gace.dq.teacher-candidate-return/v2","source":review,"initial":initial,"teacher_guidance":guidance,
+                "revision":rev,"data_class":"LOCAL_ONLY","training_execution_authorized":False,"external_transmission_authorized":False},"candidate_digest")
+            rubric=seal({"schema":"gace.kb.case-evaluation-rubric/v1","source_review_sha256":review["review_sha256"],
+                "owner_id":"independent-owner","method":"INDEPENDENT_EVALUATION","scope":"TEXT_ONLY","criteria":[{"id":"correct","requirement":"independent criterion"}]},"rubric_digest")
+            self.assertEqual(read_case_teacher_rubric(root,packet,read_rights=rights,read_case_rubric=lambda _:rubric,read_native_source=read_source),rubric)
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_CHANGED"):
+                read_case_teacher_rubric(root,packet,read_rights=rights,read_case_rubric=lambda _:rubric)
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_CHANGED"):
+                read_source({**review,"review_input":{"instruction":"changed","context":""}},model)
+            self.assertFalse(root.exists())
+            self.assertEqual(path.read_bytes(),before)
