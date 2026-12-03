@@ -136,3 +136,21 @@ class DirectOriginalSourceTests(unittest.TestCase):
             next_native_training([],lambda:[{**education,"previous_version":None}])
         with self.assertRaises(LearningAssetContractError):
             next_native_training([],lambda:[first,{**education,"target_model":"Qwen/Qwen2.5-Coder-7B-Instruct"}])
+
+    def test_original_pass_never_depends_on_education_store(self):
+        from learning_asset_store import compose_direct_native_owner,next_native_training
+        from unittest.mock import patch
+        model="Qwen/Qwen3.5-4B"
+        name,(revision,file)=next(iter(NATIVE_TEACHER_SOURCES.items()))
+        source={"repo":name,"revision":revision,"file":file,"file_sha256":"f"*64,"row_count":2}
+        plans=[{"target_model":model,"dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}]
+        composed=compose_direct_native_owner(pathlib.Path("/unused"),{},sources=[source],model_plans=plans,
+             batch_size=1,dev_versions={model:"old-dev"},checkpoint_manifests={model:"b"*64})
+        queue=composed["read_native_training_queue"]
+        with patch("learning_asset_store.native_education_queue_from_store",side_effect=RuntimeError("unavailable derived owner")) as derived:
+            first=next_native_training([],queue)
+            second=next_native_training([first["dataset_version"]],queue)
+            self.assertEqual(second["previous_version"],first["dataset_version"])
+            derived.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError,"unavailable derived owner"):
+                next_native_training([first["dataset_version"],second["dataset_version"]],queue)

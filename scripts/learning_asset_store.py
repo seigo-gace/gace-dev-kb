@@ -807,7 +807,7 @@ def read_native_education_source(root,source,model,*,read_selection,read_rights,
     if not all(callable(x) for x in (read_selection,read_rights,read_queue)):
         fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
     version=source.get("dataset_version")
-    queue=_json(_dump(read_queue()).encode())
+    queue=_json(_dump(read_native_queue_for_progress(read_queue,[])).encode())
     next_native_training([],lambda:queue)
     entries=[e for e in queue if e["dataset_version"]==version and e["target_model"]==model
              and e.get("objective")!="decision-v1"]
@@ -821,7 +821,7 @@ def read_native_education_source(root,source,model,*,read_selection,read_rights,
     grant=direct_source_right(root,span,model,"local_learning",read_rights)
     rows=read_direct_native_training_range(root,span,dataset_version=version,target_model=model)
     matches=[direct_original_review(row) for row in rows if direct_original_review(row)["case_id"]==source.get("case_id")]
-    if (matches!=[source] or read_selection(request)!=selected or read_queue()!=queue
+    if (matches!=[source] or read_selection(request)!=selected or read_native_queue_for_progress(read_queue,[])!=queue
             or direct_source_right(root,span,model,"local_learning",read_rights)!=grant):
         fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
     return matches[0]
@@ -2125,7 +2125,9 @@ def native_education_queue_from_store(root,base,legacy,read_dev,*,batch_size):
                 entries.append({"dataset_version":version,"target_model":model,"previous_version":previous[model],
                     "dev_holdout_digest":plans[model]["dev_holdout_digest"],"memory_reservation_bytes":plans[model]["memory_reservation_bytes"]})
                 previous[model]=version
-        ids=[aid for (aid,) in db.execute("SELECT asset_id FROM assets WHERE split='train' AND case_id LIKE 'dq-case-%' AND version LIKE '3.%' ORDER BY rowid") if aid not in used]
+        from learning_asset_original_intake import excluded_digests
+        excluded=excluded_digests()
+        ids=[aid for aid,archive in db.execute("SELECT a.asset_id,d.archive_sha FROM assets a JOIN datasets d ON d.version=a.version WHERE a.split='train' AND a.case_id LIKE 'dq-case-%' AND a.version LIKE '3.%' ORDER BY a.rowid") if aid not in used and archive not in excluded]
     if not ids or pending==set(plans):return entries,selections
     if not all(callable(legacy.get(k)) for k in ("read_rights","read_verified_row")):return entries,selections
     candidates={model:[] for model in plans if model not in pending}
@@ -2255,7 +2257,12 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
                 or (item.get("objective")=="decision-v1")!=(request.get("params",{}).get("objective")=="decision-v1")):
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         return {**selection,"packet_digest":request["packet_digest"]}
-    def queue():
+    def queue(completed=None):
+        # Never scan the candidate store, ask for derived rights or prepare
+        # education while a first-pass original remains. The ordinary
+        # direct-source path is independent of the old KB candidate store.
+        if completed is not None and any(e["dataset_version"] not in completed for e in base):
+            return _json(_dump(base).encode())
         education,_=education_plan()
         return _json(_dump(base+education+optional).encode())
     return {**legacy,"read_selection":read_selection,"read_independent_dev":read_dev,
@@ -2362,6 +2369,16 @@ def build_native_training_plan(catalog,model_plans,batch_size):
     return {"queue":queue,"asset_ids_by_version":selection}
 
 
+def read_native_queue_for_progress(read_queue,completed):
+    """Support existing zero-argument owners and progress-aware direct owners."""
+    import inspect
+    try:
+        inspect.signature(read_queue).bind(completed)
+    except (TypeError,ValueError):
+        return read_queue()
+    return read_queue(completed)
+
+
 def next_native_training(completed,read_queue):
     """Return only a pinned owner's next original-teacher batch descriptor.
     The ordinary formal readers still independently admit every row and DEV.
@@ -2370,7 +2387,7 @@ def next_native_training(completed,read_queue):
     if not isinstance(completed,list) or len(completed)!=len(set(completed)):
         fail("LEARNING_NATIVE_QUEUE_INVALID")
     for version in completed:_id(version)
-    queue=_json(_dump(read_queue()).encode())
+    queue=_json(_dump(read_native_queue_for_progress(read_queue,completed)).encode())
     if not isinstance(queue,list):fail("LEARNING_NATIVE_QUEUE_INVALID")
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
     seen=set();seen_runs=set();previous_by_model={}
@@ -2407,7 +2424,7 @@ def next_native_training(completed,read_queue):
         previous_by_model[lane]=run
         if entry["dataset_version"] in seen or run in seen_runs:fail("LEARNING_NATIVE_QUEUE_INVALID")
         seen.add(entry["dataset_version"]);seen_runs.add(run)
-    if _json(_dump(read_queue()).encode())!=queue:fail("LEARNING_NATIVE_QUEUE_CHANGED")
+    if _json(_dump(read_native_queue_for_progress(read_queue,completed)).encode())!=queue:fail("LEARNING_NATIVE_QUEUE_CHANGED")
     return next((entry for entry in queue if entry.get("run_id",entry["dataset_version"]) not in completed and
                  (entry.get("previous_version") is None or entry["previous_version"] in completed)),None)
 

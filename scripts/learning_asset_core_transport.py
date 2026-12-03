@@ -111,7 +111,17 @@ def load_authority(root, expected):
     if hasattr(module,"read_replay_queue"):
         readers["read_replay_queue"]=pinned("read_replay_queue")
     if hasattr(module,"read_native_training_queue"):
-        readers["read_native_training_queue"]=pinned("read_native_training_queue")
+        queue_reader=pinned("read_native_training_queue")
+        def read_native_queue(completed=None):
+            if completed is None:return queue_reader()
+            # Keep the exact pinned source check in both callback forms.
+            import inspect
+            try:
+                inspect.signature(module.read_native_training_queue).bind(completed)
+            except (TypeError,ValueError):
+                return queue_reader()
+            return queue_reader(completed)
+        readers["read_native_training_queue"]=read_native_queue
     if hasattr(module,"read_case_verification"):
         readers["read_case_verification"]=pinned("read_case_verification")
     if hasattr(module,"read_case_rubric"):
