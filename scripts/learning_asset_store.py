@@ -2213,7 +2213,11 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         if not isinstance(explicit,list) or any(not isinstance(e,dict) or not isinstance(e.get("dataset_version"),str) for e in explicit):
             fail("LEARNING_NATIVE_QUEUE_INVALID")
         # Older original/replay queues are not part of this directed first pass.
-        education=[e for e in explicit if e["dataset_version"].startswith("native-education-")]
+        # An existing education queue may retain other models outside this campaign.
+        # Select only models explicitly present in the current direct-source plan.
+        active_models={e["target_model"] for e in base}
+        education=[e for e in explicit if e["dataset_version"].startswith("native-education-")
+                   and e.get("target_model") in active_models]
         if education:return education,{}
         return native_education_queue_from_store(root,base,legacy,read_original_dev,batch_size=batch_size)
     def read_dev(version,expected_digest):

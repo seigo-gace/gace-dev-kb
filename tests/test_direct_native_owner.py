@@ -35,7 +35,7 @@ class DirectNativeOwnerTests(unittest.TestCase):
         valid=build_direct_native_training_plan(sources,[plan],2)
         self.assertEqual(len(valid["queue"]),2)
 
-    def test_native_queue_keeps_ordinary_sft_before_optional_decision(self):
+    def test_native_queue_keeps_ordinary_sft_before_decision(self):
         from learning_asset_store import next_native_training
         from learning_asset_contract import LearningAssetContractError
         ordinary={"dataset_version":"direct-native-fixture","target_model":"Qwen/Qwen3.5-4B",
@@ -45,3 +45,23 @@ class DirectNativeOwnerTests(unittest.TestCase):
         self.assertEqual(next_native_training([ordinary["dataset_version"]],lambda:[ordinary,decision]),decision)
         with self.assertRaises(LearningAssetContractError):
             next_native_training([],lambda:[decision,ordinary])
+
+    def test_qwen_only_campaign_excludes_legacy_coder_education(self):
+        model="Qwen/Qwen3.5-4B";coder="Qwen/Qwen2.5-Coder-7B-Instruct"
+        repo,(rev,file)=next(iter(NATIVE_TEACHER_SOURCES.items()))
+        plan={"target_model":model,"dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}
+        sources=[{"repo":repo,"revision":rev,"file":file,"file_sha256":"b"*64,"row_count":1}]
+        first=build_direct_native_training_plan(sources,[plan],1)["queue"][0]
+        education={**plan,"dataset_version":"native-education-qwen","previous_version":first["dataset_version"]}
+        unrelated={**education,"target_model":coder,"dataset_version":"native-education-coder",
+                   "previous_version":"direct-native-coder"}
+        legacy={"read_native_training_queue":lambda:[unrelated,education]}
+        owner=compose_direct_native_owner(None,legacy,sources=sources,model_plans=[plan],batch_size=1,
+            dev_versions={model:"dev"},checkpoint_manifests={model:"c"*64})
+        read=owner["read_native_training_queue"]
+        self.assertEqual(read([]),[first])
+        self.assertEqual(read([first["dataset_version"]]),[first,education])
+        from learning_asset_store import next_native_training
+        self.assertEqual(next_native_training([first["dataset_version"]],read),education)
+        self.assertIsNone(next_native_training([first["dataset_version"],education["dataset_version"]],read))
+        self.assertEqual(legacy["read_native_training_queue"](),[unrelated,education])
