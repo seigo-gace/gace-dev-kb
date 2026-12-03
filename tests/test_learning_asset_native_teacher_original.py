@@ -88,6 +88,15 @@ class NativeTeacherTests(unittest.TestCase):
             row["prompt_digest"]=store.sha(store._dump(row["messages"][:1]).encode())
             row["output_digest"]=store.sha(store._dump(row["messages"][1:]).encode())
             store._bind_native_teacher_formal_row(stored,row,native)
+            model="Qwen/Qwen3.5-4B"
+            binding=store.rights_readback_binding(stored["metadata"],purpose="local_learning",target_model=model)
+            context={"source_binding":binding,"dataset_version":"native-v1","rights_decision_ref":"fixture"}
+            projected=store.project_native_teacher_formal_row(stored,context,
+                {"purpose":"G3","base_revision":"a"*40,"tokenizer_sha256":"b"*64,"template_sha256":"c"*64},
+                {"evidence_sha256":"d"*64},native)
+            self.assertEqual(projected["messages"],row["messages"])
+            self.assertEqual(projected["teacher_model"],original["model"])
+            store._bind_native_teacher_formal_row(stored,projected,native)
             with self.assertRaisesRegex(LearningAssetContractError,"ORIGINAL_BINDING"):
                 store._bind_native_teacher_formal_row(stored,{**row,"messages":[row["messages"][0],{"role":"assistant","content":"short"}]},native)
             self.assertEqual(source.read_bytes(),before)

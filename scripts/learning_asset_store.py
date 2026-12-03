@@ -1884,6 +1884,29 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
     return readers
 
 
+def project_native_teacher_formal_row(stored,context,model_format,proof,native):
+    """Bind native text without requiring the verifier to retype the answer."""
+    if native is None or not isinstance(proof,dict):
+        fail("LEARNING_PUBLIC_TEACHER_ORIGINAL_UNAVAILABLE")
+    required={"purpose","base_revision","tokenizer_sha256","template_sha256"}
+    if not isinstance(model_format,dict) or set(model_format)!=required:
+        fail("LEARNING_PUBLIC_TEACHER_MODEL_FORMAT_INVALID")
+    record=stored["metadata"]
+    model=context["source_binding"]["target_model"]
+    messages=native["payload"]["messages"]
+    row={"schema":"debugai.teacher-training-candidate/v2","source_asset_id":record["learning_asset_id"],
+         "source_sha256":record["source_sha256"],"case_id":record["case_id"],
+         "scenario_group":record["example_group_id"],"dataset_version":context["dataset_version"],
+         "dataset_split":record["provenance"]["kind"],"student_model":model,
+         "teacher_model":native["payload"]["teacher_model"],"provenance":"public_teacher_original_verified",
+         "record_kind":"NATIVE_TEACHER_PAIR","native_source":native["source_locator"],
+         "rights_decision_ref":context["rights_decision_ref"],"verifier_digest":proof.get("evidence_sha256"),
+         **model_format,"messages":messages,"assistant_targets":[1],
+         "prompt_digest":sha(_dump(messages[:1]).encode()),"output_digest":sha(_dump(messages[1:]).encode())}
+    row["example_digest"]=sha(_dump(row).encode())
+    return row
+
+
 def _bind_native_teacher_formal_row(stored,row,native):
     """Exact original binding; the independent owner still supplies PASS."""
     pointer=stored["local_review_only"]
@@ -1975,9 +1998,13 @@ def read_authorized_verified_batch(root: Path, *, dataset_version, asset_ids, ta
                 fail("LEARNING_FORMAL_VERIFICATION_NOT_CONNECTED")
             # Existing owner may use the deterministic projection instead of
             # copying the answer and its evidence into a second manual row.
-            row=(result["row"] if "row" in result else
-                 project_case_teacher_formal_row(stored,context,result["model_format"]))
             proof=result["receipt"]
+            if "row" in result:
+                row=result["row"]
+            elif aid in native:
+                row=project_native_teacher_formal_row(stored,context,result["model_format"],proof,native[aid])
+            else:
+                row=project_case_teacher_formal_row(stored,context,result["model_format"])
             if not isinstance(row,dict) or not isinstance(proof,dict):
                 fail("LEARNING_FORMAL_VERIFICATION_INVALID")
             required={"schema","binding","owner_id","family_id","example_digest","evidence_sha256","decision","receipt_sha256"}
