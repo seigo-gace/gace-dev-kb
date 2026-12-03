@@ -2056,6 +2056,8 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if not callable(read_native_training_queue):fail("LEARNING_FORMAL_OWNER_NOT_CONNECTED")
         readers["read_next_native_training"]=lambda completed:next_native_training(
             completed,read_native_training_queue)
+        readers["read_next_native_training_interleaved"]=lambda completed:next_native_training(
+            completed,read_native_training_queue,interleaved=True)
     return readers
 
 
@@ -2266,7 +2268,7 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         # education while a first-pass original remains. The ordinary
         # direct-source path is independent of the old KB candidate store.
         if completed is not None and any(e["dataset_version"] not in completed for e in base):
-            return _json(_dump(base).encode())
+            return _json(_dump(base+optional).encode())
         education,_=education_plan()
         return _json(_dump(base+education+optional).encode())
     return {**legacy,"read_selection":read_selection,"read_independent_dev":read_dev,
@@ -2383,7 +2385,7 @@ def read_native_queue_for_progress(read_queue,completed):
     return read_queue(completed)
 
 
-def next_native_training(completed,read_queue):
+def next_native_training(completed,read_queue,*,interleaved=False):
     """Return only a pinned owner's next original-teacher batch descriptor.
     The ordinary formal readers still independently admit every row and DEV.
     No source content, rights or verification is synthesized here.
@@ -2429,8 +2431,21 @@ def next_native_training(completed,read_queue):
         if entry["dataset_version"] in seen or run in seen_runs:fail("LEARNING_NATIVE_QUEUE_INVALID")
         seen.add(entry["dataset_version"]);seen_runs.add(run)
     if _json(_dump(read_native_queue_for_progress(read_queue,completed)).encode())!=queue:fail("LEARNING_NATIVE_QUEUE_CHANGED")
-    return next((entry for entry in queue if entry.get("run_id",entry["dataset_version"]) not in completed and
-                 (entry.get("previous_version") is None or entry["previous_version"] in completed)),None)
+    done=set(completed)
+    ready=[entry for entry in queue if entry.get("run_id",entry["dataset_version"]) not in done and
+           (entry.get("previous_version") is None or entry["previous_version"] in done)]
+    if not interleaved:
+        # Legacy first-pass observers must continue to see ordinary SFT first.
+        return ready[0] if ready else None
+    sft=[entry for entry in ready if entry.get("objective")!="decision-v1"]
+    decision=[entry for entry in ready if entry.get("objective")=="decision-v1"]
+    if not sft or not decision:
+        return ready[0] if ready else None
+    # Start with SFT; thereafter balance completed jobs, not whole campaigns.
+    # Never mix predecessor chains or change the shared writer lease.
+    sft_done=sum(e["dataset_version"] in done for e in queue if e.get("objective")!="decision-v1")
+    decision_done=sum(e["run_id"] in done for e in queue if e.get("objective")=="decision-v1")
+    return decision[0] if decision_done<sft_done else sft[0]
 
 
 def project_native_teacher_formal_row(stored,context,model_format,proof,native):

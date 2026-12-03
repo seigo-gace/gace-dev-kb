@@ -65,3 +65,23 @@ class DirectNativeOwnerTests(unittest.TestCase):
         self.assertEqual(next_native_training([first["dataset_version"]],read),education)
         self.assertIsNone(next_native_training([first["dataset_version"],education["dataset_version"]],read))
         self.assertEqual(legacy["read_native_training_queue"](),[unrelated,education])
+
+    def test_direct_decision_is_visible_before_full_sft_without_education_scan(self):
+        from unittest.mock import patch
+        from learning_asset_store import next_native_training
+        from learning_asset_public_intake import DECIDER_REVISION,DECIDER_BLOBS
+        model="Qwen/Qwen3.5-4B"
+        repo,(rev,file)=next(iter(NATIVE_TEACHER_SOURCES.items()))
+        plan={"target_model":model,"dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3}
+        sources=[{"repo":repo,"revision":rev,"file":file,"file_sha256":"b"*64,"row_count":3}]
+        decision={"sources":[{"repo":"Mapika/decider","revision":DECIDER_REVISION,
+            "file":next(iter(DECIDER_BLOBS)),"file_sha256":"c"*64,"row_count":2}],
+            "model_plan":plan,"batch_size":1,"dev_version":"decision-dev"}
+        owner=compose_direct_native_owner(None,{},sources=sources,model_plans=[plan],batch_size=1,
+            dev_versions={model:"dev"},checkpoint_manifests={model:"d"*64},decision=decision)
+        read=owner["read_native_training_queue"]
+        with patch("learning_asset_store.native_education_queue_from_store",side_effect=AssertionError("premature education")):
+            first=next_native_training([],read,interleaved=True)
+            done=[first["dataset_version"]]
+            self.assertEqual(next_native_training(done,read,interleaved=True)["objective"],"decision-v1")
+            self.assertNotIn("objective",next_native_training(done,read))
