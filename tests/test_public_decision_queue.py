@@ -36,3 +36,21 @@ class PublicDecisionQueueTests(unittest.TestCase):
         self.assertIsNone(next_native_training(completed,lambda:q,interleaved=True))
         self.assertEqual(next_native_training([ordinary[0]["dataset_version"]],lambda:q),ordinary[1])
         self.assertEqual(next_native_training([ordinary[0]["dataset_version"]],lambda:q,interleaved=True),decision[0])
+
+    def test_alternate_preserves_denied_predecessor_and_independent_lane(self):
+        from learning_asset_contract import LearningAssetContractError
+        model={"target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"b"*64,
+               "memory_reservation_bytes":24*1024**3}
+        sft=[{**model,"dataset_version":"direct-native-sft"+str(i),
+              "previous_version":None if i==0 else "direct-native-sft"+str(i-1)} for i in range(2)]
+        source={"repo":"Mapika/decider","revision":DECIDER_REVISION,"file":next(iter(DECIDER_BLOBS)),
+                "file_sha256":"a"*64,"row_count":2}
+        decision=build_direct_decision_training_plan([source],model,1)["queue"]
+        q=sft+decision
+        self.assertEqual(next_native_training([],lambda:q,interleaved=True,denied=sft[0]["dataset_version"]),decision[0])
+        done=[sft[0]["dataset_version"]]
+        self.assertEqual(next_native_training(done,lambda:q,interleaved=True,denied=decision[0]["dataset_version"]),sft[1])
+        self.assertEqual(next_native_training(done,lambda:q,interleaved=True),decision[0])
+        with self.assertRaises(LearningAssetContractError):
+            next_native_training(done,lambda:q,interleaved=True,denied=decision[1]["dataset_version"])
+        self.assertIsNone(next_native_training([],lambda:sft,interleaved=True,denied=sft[0]["dataset_version"]))

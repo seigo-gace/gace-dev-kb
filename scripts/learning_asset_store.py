@@ -2058,6 +2058,8 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
             completed,read_native_training_queue)
         readers["read_next_native_training_interleaved"]=lambda completed:next_native_training(
             completed,read_native_training_queue,interleaved=True)
+        readers["read_next_native_training_alternate"]=lambda completed,denied:next_native_training(
+            completed,read_native_training_queue,interleaved=True,denied=denied)
     return readers
 
 
@@ -2385,7 +2387,7 @@ def read_native_queue_for_progress(read_queue,completed):
     return read_queue(completed)
 
 
-def next_native_training(completed,read_queue,*,interleaved=False):
+def next_native_training(completed,read_queue,*,interleaved=False,denied=None):
     """Return only a pinned owner's next original-teacher batch descriptor.
     The ordinary formal readers still independently admit every row and DEV.
     No source content, rights or verification is synthesized here.
@@ -2440,12 +2442,18 @@ def next_native_training(completed,read_queue,*,interleaved=False):
     sft=[entry for entry in ready if entry.get("objective")!="decision-v1"]
     decision=[entry for entry in ready if entry.get("objective")=="decision-v1"]
     if not sft or not decision:
-        return ready[0] if ready else None
-    # Start with SFT; thereafter balance completed jobs, not whole campaigns.
-    # Never mix predecessor chains or change the shared writer lease.
-    sft_done=sum(e["dataset_version"] in done for e in queue if e.get("objective")!="decision-v1")
-    decision_done=sum(e["run_id"] in done for e in queue if e.get("objective")=="decision-v1")
-    return decision[0] if decision_done<sft_done else sft[0]
+        preferred=ready[0] if ready else None
+    else:
+        sft_done=sum(e["dataset_version"] in done for e in queue if e.get("objective")!="decision-v1")
+        decision_done=sum(e["run_id"] in done for e in queue if e.get("objective")=="decision-v1")
+        preferred=decision[0] if decision_done<sft_done else sft[0]
+    if denied is None:return preferred
+    # A rejected preparation is not completion. Only the other objective can
+    # advance, under its own unchanged predecessor and independent admission.
+    if not isinstance(denied,str) or preferred is None or preferred["dataset_version"]!=denied:
+        fail("LEARNING_NATIVE_QUEUE_CHANGED")
+    other=sft if preferred.get("objective")=="decision-v1" else decision
+    return other[0] if other else None
 
 
 def project_native_teacher_formal_row(stored,context,model_format,proof,native):
