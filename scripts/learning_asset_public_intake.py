@@ -283,7 +283,14 @@ def register_native_teacher_range(root, source, *, repo, revision, source_file, 
     if repo not in NATIVE_PAIR_LICENSES:
         fail("PUBLIC_TEACHER_PAIR_ENCODER_UNAVAILABLE")
     base = (Path(root).parent / "deep-qwen-public-datasets").resolve(strict=True)
-    source = Path(source).absolute()
+    source = Path(source)
+    if source.is_symlink() or not source.is_file():
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
+    # Windows may expose the same directory by its 8.3 short name. Resolve
+    # both sides before checking containment; retain the exact real file.
+    source = source.resolve(strict=True)
+    if not source.is_relative_to(base):
+        fail("PUBLIC_TEACHER_SOURCE_INVALID")
     relative_path = source.relative_to(base).as_posix()
     if native_source_path(root, relative_path) != source:
         fail("PUBLIC_TEACHER_SOURCE_INVALID")
