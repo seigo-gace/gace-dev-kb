@@ -34,3 +34,14 @@ class DirectNativeOwnerTests(unittest.TestCase):
                 build_direct_native_training_plan(sources,plans,2)
         valid=build_direct_native_training_plan(sources,[plan],2)
         self.assertEqual(len(valid["queue"]),2)
+
+    def test_native_queue_keeps_ordinary_sft_before_optional_decision(self):
+        from learning_asset_store import next_native_training
+        from learning_asset_contract import LearningAssetContractError
+        ordinary={"dataset_version":"direct-native-fixture","target_model":"Qwen/Qwen3.5-4B",
+                  "dev_holdout_digest":"a"*64,"memory_reservation_bytes":24*1024**3,"previous_version":None}
+        decision={**ordinary,"dataset_version":"direct-native-decision-fixture","objective":"decision-v1","run_id":"decision-fixture"}
+        self.assertEqual(next_native_training([],lambda:[ordinary,decision]),ordinary)
+        self.assertEqual(next_native_training([ordinary["dataset_version"]],lambda:[ordinary,decision]),decision)
+        with self.assertRaises(LearningAssetContractError):
+            next_native_training([],lambda:[decision,ordinary])

@@ -2190,6 +2190,7 @@ def next_native_training(completed,read_queue):
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
     seen=set();seen_runs=set();previous_by_model={}
     decision_fields=fields|{"previous_version","objective","run_id"}
+    decision_lane_started=False
     for entry in queue:
         if (not isinstance(entry,dict) or set(entry) not in (fields,fields|{"previous_version"},decision_fields) or
             entry["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or
@@ -2201,6 +2202,9 @@ def next_native_training(completed,read_queue):
         _id(entry["dataset_version"])
         model=entry["target_model"]
         decision=set(entry)==decision_fields
+        # The first-pass completion reader relies on SFT ranges preceding all optional decision ranges.
+        if decision_lane_started and not decision:fail("LEARNING_NATIVE_QUEUE_PREDECESSOR_INVALID")
+        decision_lane_started=decision_lane_started or decision
         run=entry.get("run_id",entry["dataset_version"])
         _id(run)
         if decision and (entry["objective"]!="decision-v1" or model!="Qwen/Qwen3.5-4B" or
