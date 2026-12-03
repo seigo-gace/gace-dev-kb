@@ -106,6 +106,24 @@ class DirectOriginalSourceTests(unittest.TestCase):
             self.assertEqual(json.loads(payload["packet_json"]),packet)
             self.assertEqual(json.loads(payload["verification_json"]),proof)
             self.assertEqual(path.read_bytes(),before)
+            from learning_asset_store import native_education_queue_from_store
+            calls=[]
+            def derived_right(binding):
+                calls.append(binding)
+                return {"schema":"gace.rights-confirmation.v1","binding":binding,"owner_id":"fixture-owner",
+                    "receipt_id":"derived-right","evidence_sha256":"2"*64,"issued_at":now-1,"expires_at":now+3600,
+                    "decision":"allowed","revocation_state":"not_revoked"}
+            def verified(context,review):
+                return {"receipt":{"decision":"PASS","binding":context}}
+            legacy={"read_rights":derived_right,"read_verified_row":verified}
+            get_dev=lambda version,digest:{"evaluation_snapshot_sha256":"3"*64}
+            entries,selections=native_education_queue_from_store(root,plan["queue"],legacy,get_dev,batch_size=16)
+            self.assertEqual(len(entries),1)
+            self.assertEqual(entries[0]["previous_version"],version)
+            self.assertEqual(selections[entries[0]["dataset_version"]]["asset_ids"],[first["asset_id"]])
+            self.assertEqual(native_education_queue_from_store(root,plan["queue"],{**legacy,"read_verified_row":lambda *args:None},get_dev,batch_size=16),([],{}))
+            self.assertEqual(native_education_queue_from_store(root,plan["queue"],{**legacy,"read_rights":lambda b:{**derived_right(b),"decision":"denied"}},get_dev,batch_size=16),([],{}))
+            self.assertTrue(calls)
 
     def test_approved_education_queue_uses_same_model_predecessor(self):
         from learning_asset_store import next_native_training

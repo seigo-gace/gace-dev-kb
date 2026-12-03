@@ -2087,6 +2087,100 @@ def read_native_training_catalog(root):
     return sorted(items,key=lambda x:(x["source"]["repo"],x["source"]["revision"],x["source"]["file"],x["source"]["row_index"]))
 
 
+def native_education_queue_from_store(root,base,legacy,read_dev,*,batch_size):
+    """Select the next genuinely admitted education batch from existing KB records.
+
+    Reuse immutable formal snapshots for already prepared runs, the original
+    model-specific DEV receipt, and the installed rights/verification readers.
+    No new ledger, grant, candidate registration, or verifier result is issued.
+    """
+    import time
+    from learning_asset_contract import validate_rights_readback_shape
+    try:
+        db=_connect(root)
+    except LearningAssetContractError as exc:
+        if str(exc) in ("LEARNING_STORE_NOT_INITIALIZED","LEARNING_STORE_DIRECTORY_MISSING"):
+            return [],{}
+        raise
+    plans={e["target_model"]:e for e in base}
+    entries=[];selections={};used=set();pending=set()
+    previous={model:e["dataset_version"] for model,e in plans.items()}
+    with closing(db):
+        db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_snapshots'").fetchone():
+            has_consumption=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_training_consumptions'").fetchone()
+            consumed={v for (v,) in db.execute("SELECT version FROM formal_training_consumptions")} if has_consumption else set()
+            for (version,) in db.execute("SELECT version FROM formal_training_snapshots WHERE version LIKE 'native-education-%' ORDER BY rowid"):
+                snapshot=_formal_snapshot(db,version)
+                model=snapshot["target_model"]
+                if model not in plans or snapshot.get("policy_revision")!="native-education-v1" or snapshot.get("dev_holdout_digest")!=plans[model]["dev_holdout_digest"]:
+                    fail("LEARNING_NATIVE_EDUCATION_SNAPSHOT_INVALID")
+                ids=snapshot.get("asset_ids")
+                if not isinstance(ids,list) or not ids or len(set(ids))!=len(ids) or used.intersection(ids):
+                    fail("LEARNING_NATIVE_EDUCATION_SNAPSHOT_INVALID")
+                if model in pending:fail("LEARNING_NATIVE_EDUCATION_SNAPSHOT_INVALID")
+                if version not in consumed:pending.add(model)
+                used.update(ids)
+                selections[version]={k:snapshot[k] for k in ("dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision")}
+                entries.append({"dataset_version":version,"target_model":model,"previous_version":previous[model],
+                    "dev_holdout_digest":plans[model]["dev_holdout_digest"],"memory_reservation_bytes":plans[model]["memory_reservation_bytes"]})
+                previous[model]=version
+        ids=[aid for (aid,) in db.execute("SELECT asset_id FROM assets WHERE split='train' AND case_id LIKE 'dq-case-%' AND version LIKE '3.%' ORDER BY rowid") if aid not in used]
+    if not ids or pending==set(plans):return entries,selections
+    if not all(callable(legacy.get(k)) for k in ("read_rights","read_verified_row")):return entries,selections
+    candidates={model:[] for model in plans if model not in pending}
+    for stored in get_candidate_batch(root,ids,include_local_review_payload=True):
+        raw=stored["local_review_only"].get("teacher_output")
+        if not isinstance(raw,dict) or set(raw)!={"packet_json","verification_json"}:continue
+        packet=_json(raw["packet_json"].encode())
+        if packet.get("schema")!="gace.dq.teacher-candidate-return/v2" or packet.get("source",{}).get("schema")!="gace.direct-native-review/v1":continue
+        source,model=_validate_case_teacher_packet(packet)
+        proof=_json(raw["verification_json"].encode())
+        _validate_case_teacher_verification(packet,proof)
+        if model not in candidates or len(candidates[model])>=batch_size:continue
+        if not any(e["dataset_version"]==source["dataset_version"] and e["target_model"]==model for e in base):continue
+        record=stored["metadata"]
+        binding=rights_readback_binding(record,purpose="local_learning",target_model=model)
+        try:
+            right=legacy["read_rights"](binding)
+            validate_rights_readback_shape(record,right,purpose="local_learning",target_model=model,now=int(time.time()))
+        except (KeyError,PermissionError):
+            continue
+        except LearningAssetContractError as exc:
+            if str(exc) in ("LEARNING_RIGHTS_RECEIPT_DENIED","LEARNING_RIGHTS_RECEIPT_EXPIRED_OR_INVALID","LEARNING_RIGHTS_RECEIPT_INVALID"):continue
+            raise
+        candidates[model].append((stored,right))
+    for model,items in candidates.items():
+        if not items:continue
+        template=plans[model];dev=read_dev(template["dataset_version"],template["dev_holdout_digest"])
+        ids=[stored["metadata"]["learning_asset_id"] for stored,_ in items]
+        version="native-education-"+sha(_dump([model,previous[model],ids]).encode())[:40]
+        selection={"dataset_version":version,"asset_ids":ids,"target_model":model,
+                   "evaluation_snapshot_sha256":dev["evaluation_snapshot_sha256"],"policy_revision":"native-education-v1"}
+        # Do not publish a queue entry if the existing independent reader
+        # cannot bind the exact selected version and verified example.
+        ready=True
+        for stored,right in items:
+            review=_project_original_review(stored,stored["metadata"]["learning_asset_id"])
+            context={"source_binding":right["binding"],"review_sha256":review["review_sha256"],"dataset_version":version,
+                     "policy_revision":selection["policy_revision"],"evaluation_snapshot_sha256":selection["evaluation_snapshot_sha256"],
+                     "rights_decision_ref":right["receipt_id"]}
+            try:
+                result=legacy["read_verified_row"](context,review)
+            except (KeyError,PermissionError):
+                ready=False;break
+            except LearningAssetContractError as exc:
+                if str(exc) not in ("LEARNING_FORMAL_VERIFICATION_NOT_CONNECTED","LEARNING_FORMAL_VERIFICATION_NOT_AVAILABLE"):raise
+                ready=False;break
+            if not isinstance(result,dict) or result.get("receipt",{}).get("decision")!="PASS" or result["receipt"].get("binding")!=context:
+                ready=False;break
+        if not ready:continue
+        entries.append({"dataset_version":version,"target_model":model,"previous_version":previous[model],
+                        "dev_holdout_digest":template["dev_holdout_digest"],"memory_reservation_bytes":template["memory_reservation_bytes"]})
+        selections[version]=selection
+    return entries,selections
+
+
 def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev_versions,checkpoint_manifests,decision=None):
     """Extend the existing pinned physical owner, without candidate registration.
     The source authorization callback is the owner's existing read_rights;
@@ -2098,7 +2192,9 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         plan={"queue":plan["queue"]+extra["queue"],"direct_sources_by_version":{**plan["direct_sources_by_version"],**extra["direct_sources_by_version"]}}
         next_native_training([],lambda:plan["queue"])
     versions={item["dataset_version"]:item for item in plan["queue"]}
-    def read_dev(version,expected_digest):
+    base=[e for e in plan["queue"] if e.get("objective")!="decision-v1"]
+    optional=[e for e in plan["queue"] if e.get("objective")=="decision-v1"]
+    def read_original_dev(version,expected_digest):
         if version not in versions:return legacy["read_independent_dev"](version,expected_digest)
         entry=versions[version];model=entry["target_model"]
         if expected_digest!=entry["dev_holdout_digest"]:fail("LEARNING_FORMAL_DEV_BINDING")
@@ -2109,9 +2205,40 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
             fail("LEARNING_FORMAL_DEV_BINDING")
         # Rebind only the training run identifier, not the DEV rows or owner.
         return {**receipt,"dataset_version":version}
+    def education_plan():
+        read_existing=legacy.get("read_native_training_queue")
+        explicit=read_existing() if read_existing is not None else []
+        if not isinstance(explicit,list) or any(not isinstance(e,dict) or not isinstance(e.get("dataset_version"),str) for e in explicit):
+            fail("LEARNING_NATIVE_QUEUE_INVALID")
+        # Older original/replay queues are not part of this directed first pass.
+        education=[e for e in explicit if e["dataset_version"].startswith("native-education-")]
+        if education:return education,{}
+        return native_education_queue_from_store(root,base,legacy,read_original_dev,batch_size=batch_size)
+    def read_dev(version,expected_digest):
+        if version.startswith("native-education-"):
+            entries,selections=education_plan()
+            if version in selections:
+                entry=next(e for e in entries if e["dataset_version"]==version)
+                if expected_digest!=entry["dev_holdout_digest"]:fail("LEARNING_FORMAL_DEV_BINDING")
+                original=next(e for e in reversed(base) if e["target_model"]==entry["target_model"])
+                return {**read_original_dev(original["dataset_version"],expected_digest),"dataset_version":version}
+        return read_original_dev(version,expected_digest)
     def read_selection(request):
         version=request.get("dataset_version")
-        if version not in versions:return legacy["read_selection"](request)
+        if version not in versions:
+            if isinstance(version,str) and version.startswith("native-education-"):
+                entries,selections=education_plan()
+                if version in selections:
+                    selection=selections[version];model=selection["target_model"]
+                    entry=next(e for e in entries if e["dataset_version"]==version)
+                    if request.get("dev_holdout_digest")!=entry["dev_holdout_digest"]:fail("LEARNING_FORMAL_DEV_BINDING")
+                    if "packet_digest" not in request:
+                        if request.get("target_model")!=model:fail("LEARNING_FORMAL_TARGET_MODEL_INVALID")
+                        return selection
+                    if request["packet_digest"]!=sha(_dump({k:v for k,v in request.items() if k!="packet_digest"}).encode()) or request.get("checkpoint_manifest_sha256")!=checkpoint_manifests[model] or request.get("params",{}).get("objective")=="decision-v1":
+                        fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
+                    return {**selection,"packet_digest":request["packet_digest"]}
+            return legacy["read_selection"](request)
         item=versions[version];model=item["target_model"]
         expected=item["dev_holdout_digest"]
         if request.get("dev_holdout_digest")!=expected:fail("LEARNING_FORMAL_DEV_BINDING")
@@ -2129,14 +2256,7 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         return {**selection,"packet_digest":request["packet_digest"]}
     def queue():
-        # Reuse the pinned owner\'s existing formal queue for approved education batches.
-        # No registration, permission, or selection is inferred from a candidate receipt.
-        read_existing=legacy.get("read_native_training_queue")
-        education=read_existing() if read_existing is not None else []
-        if not isinstance(education,list) or any(not isinstance(e,dict) or not isinstance(e.get("dataset_version"),str) or not e["dataset_version"].startswith("native-education-") for e in education):
-            fail("LEARNING_NATIVE_QUEUE_INVALID")
-        base=[e for e in plan["queue"] if e.get("objective")!="decision-v1"]
-        optional=[e for e in plan["queue"] if e.get("objective")=="decision-v1"]
+        education,_=education_plan()
         return _json(_dump(base+education+optional).encode())
     return {**legacy,"read_selection":read_selection,"read_independent_dev":read_dev,
             "read_native_training_queue":queue}
