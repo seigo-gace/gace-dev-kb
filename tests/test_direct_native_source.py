@@ -86,3 +86,23 @@ class DirectOriginalSourceTests(unittest.TestCase):
                 read_source({**review,"review_input":{"instruction":"changed","context":""}},model)
             self.assertFalse(root.exists())
             self.assertEqual(path.read_bytes(),before)
+            # The original itself must not become a KB candidate. Only the
+            # independently verified corrected trajectory is returned.
+            from learning_asset_store import register_case_teacher_candidate,get_candidate
+            proof=seal({"schema":"gace.kb.case-teacher-verification/v1","candidate_digest":packet["candidate_digest"],
+                "source_review_sha256":review["review_sha256"],"revision_result_digest":rev["result_digest"],
+                "owner_id":"independent-owner","method":"INDEPENDENT_EVALUATION","test_digest":rubric["rubric_digest"],
+                "evidence_sha256":"1"*64,"decision":"PASS"},"receipt_sha256")
+            (root/"data").mkdir(parents=True)
+            first=register_case_teacher_candidate(root,packet,read_rights=rights,read_case_verification=lambda _:proof,read_native_source=read_source)
+            self.assertEqual(first["status"],"REGISTERED")
+            self.assertEqual(first["source_asset_id"],review["asset_id"])
+            self.assertFalse(first["training_execution_authorized"])
+            self.assertEqual(register_case_teacher_candidate(root,packet,read_rights=rights,read_case_verification=lambda _:proof,
+                read_native_source=read_source)["status"],"ALREADY_REGISTERED")
+            saved=get_candidate(root,first["asset_id"],include_local_review_payload=True)
+            self.assertEqual(saved["rights"]["local_learning"],"unknown")
+            payload=saved["local_review_only"]["teacher_output"]
+            self.assertEqual(json.loads(payload["packet_json"]),packet)
+            self.assertEqual(json.loads(payload["verification_json"]),proof)
+            self.assertEqual(path.read_bytes(),before)
