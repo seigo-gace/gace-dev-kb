@@ -3,6 +3,56 @@ sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"scripts"))
 from learning_asset_store import compose_direct_native_owner,build_direct_native_training_plan,sha,_dump
 from learning_asset_public_intake import NATIVE_TEACHER_SOURCES
 class DirectNativeOwnerTests(unittest.TestCase):
+    def test_sequence_profile_orders_known_fit_then_unknown_then_long_without_omission(self):
+        from learning_asset_store import next_native_training
+        model="Qwen/Qwen3.5-4B"
+        source_specs=list(NATIVE_TEACHER_SOURCES.items())[:2]
+        sources=[{"repo":repo,"revision":rev,"file":file,"file_sha256":c*64,"row_count":6}
+                 for (repo,(rev,file)),c in zip(source_specs,("a","b"))]
+        plan={"target_model":model,"dev_holdout_digest":"c"*64,"memory_reservation_bytes":24*1024**3}
+        profile={"schema":"gace.native-sequence-profile/v1","target_model":model,
+            "checkpoint_revision":"d"*40,"checkpoint_manifest_sha256":"e"*64,"tokenizer_sha256":"f"*64,
+            "max_length":8192,"sources":[
+                {**sources[0],"measured":[{"row_index":i,"sequence_tokens":n} for i,n in ((0,100),(1,8193),(2,200),(3,None))]},
+                {**sources[1],"measured":[{"row_index":i,"sequence_tokens":n} for i,n in ((0,8192),(1,300),(2,400),(3,9000))]}]}
+        made=build_direct_native_training_plan(sources,[plan],2,sequence_profile=profile)
+        queue=made["queue"];spans=[made["direct_sources_by_version"][e["dataset_version"]] for e in queue]
+        first,second=[s["repo"] for s in sources]
+        ordered=[(s["repo"],s["row_start"],s["row_count"]) for s in spans]
+        self.assertEqual(ordered,[(first,0,1),(first,2,1),(second,0,2),(second,2,1),
+                                  (first,4,2),(second,4,2),(first,1,1),(first,3,1),(second,3,1)])
+        rows=[(s["repo"],i) for s in spans for i in range(s["row_start"],s["row_start"]+s["row_count"])]
+        self.assertEqual(len(rows),12);self.assertEqual(set(rows),{(s["repo"],i) for s in sources for i in range(6)})
+        done=[e["dataset_version"] for e in queue[:-3]]
+        self.assertEqual(next_native_training(done,lambda:queue),queue[-3])
+        self.assertIsNone(next_native_training([e["dataset_version"] for e in queue],lambda:queue))
+        self.assertEqual(build_direct_native_training_plan(sources,[plan],2,sequence_profile=profile),made)
+        legacy=build_direct_native_training_plan(sources,[plan],2)
+        self.assertEqual(len(legacy["queue"]),6)
+        self.assertEqual(legacy["direct_sources_by_version"][legacy["queue"][0]["dataset_version"]]["row_start"],0)
+
+    def test_sequence_profile_rejects_invalid_source_indices_and_checkpoint_binding(self):
+        from learning_asset_contract import LearningAssetContractError
+        model="Qwen/Qwen3.5-4B";repo,(rev,file)=next(iter(NATIVE_TEACHER_SOURCES.items()))
+        sources=[{"repo":repo,"revision":rev,"file":file,"file_sha256":"a"*64,"row_count":3}]
+        plan={"target_model":model,"dev_holdout_digest":"b"*64,"memory_reservation_bytes":24*1024**3}
+        entry={**sources[0],"measured":[{"row_index":0,"sequence_tokens":100}]}
+        profile={"schema":"gace.native-sequence-profile/v1","target_model":model,"checkpoint_revision":"c"*40,
+            "checkpoint_manifest_sha256":"d"*64,"tokenizer_sha256":"e"*64,"max_length":8192,"sources":[entry]}
+        for bad in ({**profile,"max_length":16384},{**profile,"sources":[{**entry,"file_sha256":"f"*64}]},
+                    {**profile,"sources":[{**entry,"measured":[{"row_index":3,"sequence_tokens":1}]}]},
+                    {**profile,"sources":[{**entry,"measured":entry["measured"]*2}]}):
+            with self.assertRaises(LearningAssetContractError):
+                build_direct_native_training_plan(sources,[plan],2,sequence_profile=bad)
+        with self.assertRaisesRegex(LearningAssetContractError,"SEQUENCE_PROFILE_BINDING"):
+            compose_direct_native_owner(None,{},sources=sources,model_plans=[plan],batch_size=2,
+                dev_versions={model:"dev"},checkpoint_manifests={model:"f"*64},sequence_profile=profile)
+        legacy={"read_rights":lambda b:None}
+        owner=compose_direct_native_owner(None,legacy,sources=sources,model_plans=[plan],batch_size=2,
+            dev_versions={model:"dev"},checkpoint_manifests={model:"d"*64},sequence_profile=profile)
+        self.assertIs(owner["read_rights"],legacy["read_rights"])
+        self.assertEqual(len(owner["read_native_training_queue"]([])),2)
+
     def test_existing_owner_selection_from_file_ranges(self):
         model="Qwen/Qwen3.5-4B";repo,(rev,file)=next(iter(NATIVE_TEACHER_SOURCES.items()))
         rows=[["dev","a"*64,[{"role":"user","content":"dev"}]]]

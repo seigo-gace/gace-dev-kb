@@ -2187,12 +2187,16 @@ def native_education_queue_from_store(root,base,legacy,read_dev,*,batch_size):
     return entries,selections
 
 
-def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev_versions,checkpoint_manifests,decision=None):
+def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev_versions,checkpoint_manifests,decision=None,sequence_profile=None):
     """Extend the existing pinned physical owner, without candidate registration.
     The source authorization callback is the owner's existing read_rights;
     DEV is an unchanged, genuinely independent owner's existing receipt.
     """
-    plan=build_direct_native_training_plan(sources,model_plans,batch_size)
+    if sequence_profile is not None:
+        if (not isinstance(sequence_profile,dict) or sequence_profile.get("checkpoint_manifest_sha256")
+                !=checkpoint_manifests.get("Qwen/Qwen3.5-4B")):
+            fail("LEARNING_NATIVE_SEQUENCE_PROFILE_BINDING")
+    plan=build_direct_native_training_plan(sources,model_plans,batch_size,sequence_profile=sequence_profile)
     if decision is not None:
         extra=build_direct_decision_training_plan(decision["sources"],decision["model_plan"],decision["batch_size"])
         plan={"queue":plan["queue"]+extra["queue"],"direct_sources_by_version":{**plan["direct_sources_by_version"],**extra["direct_sources_by_version"]}}
@@ -2306,7 +2310,70 @@ def build_direct_decision_training_plan(sources,model_plan,batch_size):
     return {"queue":queue,"direct_sources_by_version":selection}
 
 
-def build_direct_native_training_plan(sources,model_plans,batch_size):
+def _native_budget_ranges(sources,batch_size,profile):
+    """Order measured compatible ranges first, unknown next, measured long last.
+
+    This is scheduling only. Every original row occurs exactly once; no
+    rejection, truncation, completion, grant or new snapshot is inferred.
+    The installed Core independently checks every actual sequence.
+    """
+    if profile is None:
+        return [(source,start,min(batch_size,source["row_count"]-start))
+                for source in sources for start in range(0,source["row_count"],batch_size)]
+    fields={"schema","target_model","checkpoint_revision","checkpoint_manifest_sha256",
+            "tokenizer_sha256","max_length","sources"}
+    if (not isinstance(profile,dict) or set(profile)!=fields
+            or profile["schema"]!="gace.native-sequence-profile/v1"
+            or profile["target_model"]!="Qwen/Qwen3.5-4B"
+            or not isinstance(profile["checkpoint_revision"],str)
+            or not re.fullmatch("[a-f0-9]{40}",profile["checkpoint_revision"])
+            or any(not isinstance(profile[k],str) or not re.fullmatch("[a-f0-9]{64}",profile[k])
+                   for k in ("checkpoint_manifest_sha256","tokenizer_sha256"))
+            or type(profile["max_length"]) is not int or profile["max_length"]!=8192
+            or not isinstance(profile["sources"],list)
+            or len(profile["sources"])!=len(sources)):
+        fail("LEARNING_NATIVE_SEQUENCE_PROFILE_INVALID")
+    entries={}
+    for entry in profile["sources"]:
+        if not isinstance(entry,dict) or set(entry)!={"repo","revision","file","file_sha256","row_count","measured"} or not isinstance(entry["repo"],str) or entry["repo"] in entries:
+            fail("LEARNING_NATIVE_SEQUENCE_PROFILE_INVALID")
+        entries[entry["repo"]]=entry
+    groups={0:[],1:[],2:[]}
+    for source in sources:
+        entry=entries.get(source["repo"])
+        if (entry is None or {k:entry[k] for k in source}!=source
+                or not isinstance(entry["measured"],list)):
+            fail("LEARNING_NATIVE_SEQUENCE_PROFILE_BINDING")
+        measured={}
+        for item in entry["measured"]:
+            if (not isinstance(item,dict) or set(item)!={"row_index","sequence_tokens"}
+                    or type(item["row_index"]) is not int or not 0<=item["row_index"]<source["row_count"]
+                    or item["row_index"] in measured
+                    or (item["sequence_tokens"] is not None and
+                        (type(item["sequence_tokens"]) is not int or item["sequence_tokens"]<1))):
+                fail("LEARNING_NATIVE_SEQUENCE_PROFILE_INVALID")
+            measured[item["row_index"]]=item["sequence_tokens"]
+        # Build contiguous same-class ranges, including gaps, without
+        # materializing the original rows or changing the source locator.
+        runs=[]
+        def add(kind,start,end):
+            if start==end:return
+            if runs and runs[-1][0]==kind and runs[-1][2]==start:
+                runs[-1]=(kind,runs[-1][1],end)
+            else:runs.append((kind,start,end))
+        cursor=0
+        for index,tokens in sorted(measured.items()):
+            add(1,cursor,index)
+            add(0 if tokens is not None and tokens<=profile["max_length"] else 2,index,index+1)
+            cursor=index+1
+        add(1,cursor,source["row_count"])
+        for kind,start,end in runs:
+            for offset in range(start,end,batch_size):
+                groups[kind].append((source,offset,min(batch_size,end-offset)))
+    return groups[0]+groups[1]+groups[2]
+
+
+def build_direct_native_training_plan(sources,model_plans,batch_size,*,sequence_profile=None):
     """Partition original file ranges for training, without asset IDs or DB."""
     from learning_asset_public_intake import DIRECT_NATIVE_LICENSES,NATIVE_TEACHER_SOURCES
     if not isinstance(sources,list) or not sources or type(batch_size) is not int or not 1<=batch_size<=128:
@@ -2333,15 +2400,17 @@ def build_direct_native_training_plan(sources,model_plans,batch_size):
                 or type(source["row_count"]) is not int or source["row_count"]<=0):
             fail("LEARNING_NATIVE_PLAN_INVALID")
         seen.add(source["repo"])
+    if sequence_profile is not None and models!={"Qwen/Qwen3.5-4B"}:
+        fail("LEARNING_NATIVE_SEQUENCE_PROFILE_BINDING")
+    ranges=_native_budget_ranges(sources,batch_size,sequence_profile)
     for model in model_plans:
         previous=None
-        for source in sources:
-            for start in range(0,source["row_count"],batch_size):
-                span={**source,"row_start":start,"row_count":min(batch_size,source["row_count"]-start)}
-                version="direct-native-"+sha(_dump([model,previous,span]).encode())[:48]
-                queue.append({**model,"dataset_version":version,"previous_version":previous})
-                selection[version]=span
-                previous=version
+        for source,start,count in ranges:
+            span={**source,"row_start":start,"row_count":count}
+            version="direct-native-"+sha(_dump([model,previous,span]).encode())[:48]
+            queue.append({**model,"dataset_version":version,"previous_version":previous})
+            selection[version]=span
+            previous=version
     next_native_training([],lambda:queue)
     return {"queue":queue,"direct_sources_by_version":selection}
 
