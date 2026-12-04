@@ -310,19 +310,20 @@ def source_identity(st):
 
 
 @lru_cache(maxsize=1)
-def sargedev_offsets(path,identity,expected,expected_rows):
+def sargedev_offsets(path,path_identity,descriptor_identity,expected,expected_rows):
     # One integrity-checked in-memory row-offset index per unchanged source.
     # No new file, copy, preprocessing, or full-corpus scan per batch.
     offsets=array("Q")
     h=hashlib.sha256()
     with path.open("rb") as stream:
-        if source_identity(os.fstat(stream.fileno()))!=identity:fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+        if (source_identity(os.fstat(stream.fileno()))!=descriptor_identity
+                or source_identity(path.stat())!=path_identity):fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
         while True:
             offset=stream.tell()
             line=stream.readline()
             if not line:break
             offsets.append(offset);h.update(line)
-        if (source_identity(os.fstat(stream.fileno()))!=identity or source_identity(path.stat())!=identity
+        if (source_identity(os.fstat(stream.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity
                 or len(offsets)!=expected_rows or h.hexdigest()!=expected):
             fail("PUBLIC_SARGEDEV_SOURCE_HASH_MISMATCH")
     return offsets
@@ -337,11 +338,14 @@ def read_sargedev_decision_range(root,source,*,dataset_version,target_model):
             or start+count>SARGEDEV_ROWS):
         fail("PUBLIC_SARGEDEV_SOURCE_INVALID")
     path=native_source_path(root,"public-decision-teacher/"+SARGEDEV_REPO+"/"+SARGEDEV_REVISION+"/train.jsonl")
-    identity=source_identity(path.stat())
-    offsets=sargedev_offsets(path,identity,SARGEDEV_TRAIN_SHA256,SARGEDEV_ROWS)
+    # Compare like native stat observations rather than Windows path IDs
+    # against descriptor IDs; keep both bound to the verified source cache.
+    path_identity=source_identity(path.stat())
     rows=[]
     with path.open("rb") as stream:
-        if source_identity(os.fstat(stream.fileno()))!=identity:fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+        descriptor_identity=source_identity(os.fstat(stream.fileno()))
+        if source_identity(path.stat())!=path_identity:fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+        offsets=sargedev_offsets(path,path_identity,descriptor_identity,SARGEDEV_TRAIN_SHA256,SARGEDEV_ROWS)
         stream.seek(offsets[start])
         for index in range(start,start+count):
             original=parse(stream.readline())
@@ -351,7 +355,7 @@ def read_sargedev_decision_range(root,source,*,dataset_version,target_model):
             rows.append({"schema":"gace.direct-public-decision/v1","dataset_version":dataset_version,
                          "student_model":target_model,"teacher_model":SARGEDEV_TEACHERS[original["source"]],
                          "source_locator":locator,"original":original,"messages":messages})
-        if source_identity(os.fstat(stream.fileno()))!=identity or source_identity(path.stat())!=identity:
+        if source_identity(os.fstat(stream.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity:
             fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
     return rows
 

@@ -36,7 +36,13 @@ class DirectPublicDecisionTests(unittest.TestCase):
             source={"repo":intake.SARGEDEV_REPO,"revision":intake.SARGEDEV_REVISION,"file":"train.jsonl","file_sha256":sha,"row_start":1,"row_count":1}
             args={"dataset_version":"direct-native-decision-fixture","target_model":"Qwen/Qwen3.5-4B"}
             intake.sargedev_offsets.cache_clear()
-            with patch.object(intake,"SARGEDEV_TRAIN_SHA256",sha),patch.object(intake,"SARGEDEV_ROWS",3):
+            from types import SimpleNamespace
+            native_fstat=intake.os.fstat
+            def windows_fd_stat(fd):
+                st=native_fstat(fd)
+                return SimpleNamespace(st_dev=st.st_dev,st_ino=st.st_ino+1,st_size=st.st_size,
+                                       st_mtime_ns=st.st_mtime_ns,st_ctime_ns=st.st_ctime_ns)
+            with patch.object(intake,"SARGEDEV_TRAIN_SHA256",sha),patch.object(intake,"SARGEDEV_ROWS",3),patch.object(intake.os,"fstat",side_effect=windows_fd_stat):
                 row=intake.read_direct_native_training_range(root,source,**args)[0]
                 self.assertEqual(row["original"],{**original,"id":"1"})
                 self.assertEqual(json.loads(row["messages"][1]["content"]),{"target":[.13,.87]})
