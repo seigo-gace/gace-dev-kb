@@ -120,7 +120,37 @@ def screen(candidate,root):
     Exact question/state/family checks plus lexical question-risk screening;
     not semantic equivalence proof, not final/adoption evaluation.
     """
-    queries=[json.loads(row[2][1]["content"]) for row in candidate["rows"]]
+    # Bind the screen to exact candidate rows, families and seed rather than
+    # trusting a supplied digest or a separately modified family list.
+    if (not isinstance(candidate,dict) or candidate.get("schema")!="gace.kb.decision-dev-candidate/v1"
+            or candidate.get("purpose")!="DEV_CANDIDATE_ONLY"
+            or type(candidate.get("seed")) is not int or not 0<=candidate["seed"]<2**64
+            or not isinstance(candidate.get("rows"),list) or not candidate["rows"]
+            or not isinstance(candidate.get("families"),list)
+            or len(candidate["families"])!=len(candidate["rows"])
+            or any(not isinstance(f,str) or not f for f in candidate["families"])
+            or len(set(candidate["families"]))!=len(candidate["families"])
+            or candidate.get("rows_sha256")!=sha(encoded(candidate["rows"]))):
+        raise ValueError("DECISION_DEV_CANDIDATE_BINDING")
+    seen=set()
+    queries=[]
+    for family,row in zip(candidate["families"],candidate["rows"]):
+        if (not isinstance(row,list) or len(row)!=3 or not isinstance(row[0],str)
+                or not row[0] or row[0] in seen or not isinstance(row[2],list)
+                or len(row[2])!=3 or any(not isinstance(m,dict) for m in row[2])
+                or [m.get("role") for m in row[2]]!=["system","user","assistant"]
+                or row[1]!=sha(encoded(row[2]))):
+            raise ValueError("DECISION_DEV_CANDIDATE_BINDING")
+        seen.add(row[0])
+        try:
+            query=json.loads(row[2][1]["content"])
+        except (KeyError,TypeError,ValueError) as exc:
+            raise ValueError("DECISION_DEV_CANDIDATE_BINDING") from exc
+        if (not isinstance(query,dict) or any(not isinstance(query.get(k),str) or not query[k]
+                                             for k in ("state","question"))
+                or row[0]!="dev-"+sha(encoded([family,candidate["seed"],query]))[:40]):
+            raise ValueError("DECISION_DEV_CANDIDATE_BINDING")
+        queries.append(query)
     qmap={normalize(q["question"]):i for i,q in enumerate(queries)}
     smap={normalize(q["state"]):i for i,q in enumerate(queries)}
     fmap={normalize(f):i for i,f in enumerate(candidate["families"])}

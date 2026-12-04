@@ -1,6 +1,6 @@
 import json,pathlib,sys,unittest
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"scripts"))
-from learning_asset_decision_dev import build_candidate
+from learning_asset_decision_dev import build_candidate, screen
 from learning_asset_public_intake import encoded
 from learning_asset_original_intake import sha
 
@@ -27,3 +27,16 @@ class DecisionDevCandidateTests(unittest.TestCase):
         self.assertFalse(candidate["semantic_verified"])
         self.assertFalse(candidate["rights_granted"])
         self.assertFalse(candidate["execution_authorized"])
+
+    def test_screen_rejects_unbound_candidate_before_reading_originals(self):
+        import copy
+        original=build_candidate(14793)
+        cases=[]
+        changed=copy.deepcopy(original);changed["rows"][0][2][1]["content"]="{}";cases.append(changed)
+        changed=copy.deepcopy(original);changed["families"][1]=changed["families"][0];cases.append(changed)
+        changed=copy.deepcopy(original);changed["families"][1]="unrelated-family";cases.append(changed)
+        changed=copy.deepcopy(original);changed["rows"][0][1]="0"*64;changed["rows_sha256"]=sha(encoded(changed["rows"]));cases.append(changed)
+        changed=copy.deepcopy(original);changed["rows"][1][0]=changed["rows"][0][0];changed["rows_sha256"]=sha(encoded(changed["rows"]));cases.append(changed)
+        for candidate in cases:
+            with self.assertRaisesRegex(ValueError,"DECISION_DEV_CANDIDATE_BINDING"):
+                screen(candidate,None)
