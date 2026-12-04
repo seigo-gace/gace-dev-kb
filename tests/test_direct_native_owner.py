@@ -209,3 +209,23 @@ class DirectNativeOwnerTests(unittest.TestCase):
         for changed,target,purpose in [(source,model,"external_teacher_transmission"),({**source,"file":"test.jsonl"},model,"local_learning"),({**source,"file_sha256":"0"*64},model,"local_learning"),({**source,"revision":"0"*40},model,"local_learning"),(source,"Qwen/Qwen2.5-Coder-7B-Instruct","local_learning")]:
             with self.assertRaisesRegex(LearningAssetContractError,"LEARNING_DIRECT_SOURCE_RIGHT_DENIED"):
                 direct_source_right(None,changed,target,purpose,missing)
+
+    def test_pinned_public_jev_can_train_before_dev_is_ready(self):
+        from learning_asset_store import create_formal_owner_readers, next_native_training
+        from learning_asset_public_intake import SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256
+        from learning_asset_contract import LearningAssetContractError
+        from unittest.mock import patch
+        model="Qwen/Qwen3.5-4B";empty=sha(_dump([]).encode())
+        source={"repo":SARGEDEV_REPO,"revision":SARGEDEV_REVISION,"file":"train.jsonl","file_sha256":SARGEDEV_TRAIN_SHA256,"row_count":16}
+        plan={"target_model":model,"dev_holdout_digest":empty,"memory_reservation_bytes":14*1024**3}
+        def not_called(*args):raise AssertionError("unnecessary DEV or grant")
+        legacy={"read_selection":not_called,"read_rights":not_called,"read_independent_dev":not_called}
+        owner=compose_direct_native_owner(None,legacy,sources=[],model_plans=[],batch_size=16,dev_versions={},checkpoint_manifests={model:"c"*64},decision={"sources":[source],"model_plan":plan,"batch_size":16,"dev_version":None})
+        first=next_native_training([],owner["read_native_training_queue"]);version=first["dataset_version"]
+        readers=create_formal_owner_readers(None,read_selection=owner["read_selection"],read_rights=not_called,read_verified_row=not_called,normalize_rows=not_called,read_owner_consumption=not_called,read_independent_dev=owner["read_independent_dev"])
+        batch={"dataset_version":version,"dataset_digest":"a"*64,"rights_receipt_sha256":"b"*64,"rows":[{"public":True}]}
+        with patch("learning_asset_store.read_direct_original_batch",return_value=batch):
+            self.assertEqual(readers["prepare_formal_batch"](version,model,empty),{"batch":batch,"dev_rows":[]})
+            self.assertEqual(readers["read_dev_holdout"](version,empty),[])
+        with self.assertRaises(LearningAssetContractError):
+            compose_direct_native_owner(None,legacy,sources=[],model_plans=[],batch_size=16,dev_versions={},checkpoint_manifests={model:"c"*64},decision={"sources":[{**source,"repo":"Mapika/decider"}],"model_plan":plan,"batch_size":16,"dev_version":None})

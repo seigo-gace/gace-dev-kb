@@ -1813,6 +1813,14 @@ def read_teacher_case_input(root: Path, *, target_model, asset_id, review_sha256
     return {**body,"input_digest":sha(_dump(body).encode())}
 
 
+def pinned_local_jev_source(source,model):
+    from learning_asset_public_intake import SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256
+    return (isinstance(source,dict) and model=="Qwen/Qwen3.5-4B"
+            and {k:source.get(k) for k in ("repo","revision","file","file_sha256")}==
+                {"repo":SARGEDEV_REPO,"revision":SARGEDEV_REVISION,
+                 "file":"train.jsonl","file_sha256":SARGEDEV_TRAIN_SHA256})
+
+
 def direct_source_right(root,source,model,purpose,read_rights):
     import time
     binding={"schema":"gace.native-source-rights-binding/v1","source":
@@ -1827,10 +1835,7 @@ def direct_source_right(root,source,model,purpose,read_rights):
     # This is not an owner receipt and does not authorize external transmission,
     # other files/revisions/models, or deployment. The reader verifies the
     # actual file digest before supplying any rows.
-    from learning_asset_public_intake import SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256
-    if (purpose=="local_learning" and model=="Qwen/Qwen3.5-4B" and
-            binding["source"]=={"repo":SARGEDEV_REPO,"revision":SARGEDEV_REVISION,
-                               "file":"train.jsonl","file_sha256":SARGEDEV_TRAIN_SHA256}):
+    if purpose=="local_learning" and pinned_local_jev_source(source,model):
         return {"schema":"gace.public-license-evidence/v1","binding":binding,
                 "license":"Apache-2.0",
                 "source_url":"https://huggingface.co/datasets/"+SARGEDEV_REPO+"/tree/"+SARGEDEV_REVISION,
@@ -1986,6 +1991,16 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         return rows
     def dev(version,expected_digest):
         _id(version)
+        if version.startswith("direct-native-decision-") and expected_digest==sha(_dump([]).encode()):
+            # Explicit train-only selection: no evaluation receipt is created.
+            model="Qwen/Qwen3.5-4B"
+            selection=read_selection({"dataset_version":version,"target_model":model,"dev_holdout_digest":expected_digest})
+            if (not isinstance(selection,dict) or selection.get("dataset_version")!=version
+                    or selection.get("target_model")!=model
+                    or selection.get("evaluation_snapshot_sha256")!=expected_digest
+                    or not pinned_local_jev_source(selection.get("direct_source"),model)):
+                fail("LEARNING_FORMAL_DEV_BINDING")
+            return []
         if version.startswith("direct-native-"):
             # The existing owner reads DEV by exact version; no KB snapshot.
             receipt=read_independent_dev(version,expected_digest)
@@ -2021,7 +2036,10 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         allowed=((fields-{"asset_ids"})|{"direct_source"},) if version.startswith("direct-native-") else (fields,fields|{"full_replay"})
         if set(selection) not in allowed:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
-        dev_rows=read_dev_rows(version,dev_digest,selection["evaluation_snapshot_sha256"])
+        if version.startswith("direct-native-decision-") and dev_digest==sha(_dump([]).encode()):
+            dev_rows=dev(version,dev_digest)
+        else:
+            dev_rows=read_dev_rows(version,dev_digest,selection["evaluation_snapshot_sha256"])
         value=selected_batch(selection,dev_digest)
         if dev(version,dev_digest)!=dev_rows:
             fail("LEARNING_FORMAL_DEV_CHANGED")
@@ -2286,9 +2304,14 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         item=versions[version];model=item["target_model"]
         expected=item["dev_holdout_digest"]
         if request.get("dev_holdout_digest")!=expected:fail("LEARNING_FORMAL_DEV_BINDING")
-        dev=read_dev(version,expected)
+        if item.get("objective")=="decision-v1" and expected==sha(_dump([]).encode()):
+            if not pinned_local_jev_source(plan["direct_sources_by_version"][version],model):
+                fail("LEARNING_FORMAL_DEV_BINDING")
+            snapshot=expected
+        else:
+            snapshot=read_dev(version,expected)["evaluation_snapshot_sha256"]
         selection={"dataset_version":version,"target_model":model,
-                   "evaluation_snapshot_sha256":dev["evaluation_snapshot_sha256"],
+                   "evaluation_snapshot_sha256":snapshot,
                    "policy_revision":"direct-original-v1",
                    "direct_source":plan["direct_sources_by_version"][version]}
         if "packet_digest" not in request:
@@ -2332,6 +2355,8 @@ def build_direct_decision_training_plan(sources,model_plan,batch_size):
                 or not isinstance(source["file_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",source["file_sha256"])
                 or type(source["row_count"]) is not int or source["row_count"]<=0):
             fail("LEARNING_NATIVE_PLAN_INVALID")
+        if model_plan["dev_holdout_digest"]==sha(_dump([]).encode()) and not pinned_local_jev_source(source,model_plan["target_model"]):
+            fail("LEARNING_FORMAL_DEV_BINDING")
         seen.add((source["repo"],source["file"]))
         for start in range(0,source["row_count"],batch_size):
             span={**source,"row_start":start,"row_count":min(batch_size,source["row_count"]-start)}
