@@ -2202,7 +2202,16 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         if (not isinstance(sequence_profile,dict) or sequence_profile.get("checkpoint_manifest_sha256")
                 !=checkpoint_manifests.get("Qwen/Qwen3.5-4B")):
             fail("LEARNING_NATIVE_SEQUENCE_PROFILE_BINDING")
-    plan=build_direct_native_training_plan(sources,model_plans,batch_size,sequence_profile=sequence_profile)
+    # A decision-only campaign is an explicit owner configuration, not a
+    # fallback from a denied generation lane. No ordinary corpus/DEV has to
+    # be provisioned before the existing Jev decision owner can start.
+    decision_only=sources==[] and model_plans==[] and decision is not None
+    if decision_only:
+        if sequence_profile is not None or dev_versions!={} or type(batch_size) is not int or not 1<=batch_size<=128:
+            fail("LEARNING_NATIVE_PLAN_INVALID")
+        plan={"queue":[],"direct_sources_by_version":{}}
+    else:
+        plan=build_direct_native_training_plan(sources,model_plans,batch_size,sequence_profile=sequence_profile)
     if decision is not None:
         extra=build_direct_decision_training_plan(decision["sources"],decision["model_plan"],decision["batch_size"])
         plan={"queue":plan["queue"]+extra["queue"],"direct_sources_by_version":{**plan["direct_sources_by_version"],**extra["direct_sources_by_version"]}}
@@ -2222,6 +2231,7 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         # Rebind only the training run identifier, not the DEV rows or owner.
         return {**receipt,"dataset_version":version}
     def education_plan():
+        if not base:return [],{}
         read_existing=legacy.get("read_native_training_queue")
         explicit=read_existing() if read_existing is not None else []
         if not isinstance(explicit,list) or any(not isinstance(e,dict) or not isinstance(e.get("dataset_version"),str) for e in explicit):

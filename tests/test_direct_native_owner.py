@@ -157,3 +157,38 @@ class DirectNativeOwnerTests(unittest.TestCase):
             raise RuntimeError("OWNER_UNAVAILABLE")
         with self.assertRaisesRegex(RuntimeError,"OWNER_UNAVAILABLE"):
             direct_source_right(None,source,model,"local_learning",broken_owner)
+
+    def test_jev_only_owner_does_not_require_ordinary_source_or_dev(self):
+        from unittest.mock import patch
+        from learning_asset_store import next_native_training
+        from learning_asset_public_intake import SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256
+        model="Qwen/Qwen3.5-4B"
+        dev_rows=[["dev-fixture","a"*64,[{"role":"user","content":"fixture"}]]]
+        dd=sha(_dump(dev_rows).encode())
+        def dev(version,digest):
+            self.assertEqual((version,digest),("decision-dev",dd))
+            return {"dataset_version":version,"purpose":"DEV","rows_sha256":dd,
+                    "rows":dev_rows,"evaluation_snapshot_sha256":"b"*64}
+        legacy={"read_independent_dev":dev,"read_rights":lambda binding:None}
+        plan={"target_model":model,"dev_holdout_digest":dd,"memory_reservation_bytes":14*1024**3}
+        decision={"sources":[{"repo":SARGEDEV_REPO,"revision":SARGEDEV_REVISION,"file":"train.jsonl",
+                   "file_sha256":SARGEDEV_TRAIN_SHA256,"row_count":32}],"model_plan":plan,
+                   "batch_size":16,"dev_version":"decision-dev"}
+        owner=compose_direct_native_owner(None,legacy,sources=[],model_plans=[],batch_size=16,
+            dev_versions={},checkpoint_manifests={model:"c"*64},decision=decision)
+        with patch("learning_asset_store.native_education_queue_from_store",side_effect=AssertionError("ordinary education not configured")):
+            first=next_native_training([],owner["read_native_training_queue"],interleaved=True)
+            self.assertEqual(first["objective"],"decision-v1")
+            self.assertEqual(first["target_model"],model)
+            selection=owner["read_selection"]({"dataset_version":first["dataset_version"],"target_model":model,"dev_holdout_digest":dd})
+            self.assertEqual(selection["direct_source"]["row_start"],0)
+            self.assertEqual(owner["read_independent_dev"](first["dataset_version"],dd)["rows"],dev_rows)
+            self.assertIs(owner["read_rights"],legacy["read_rights"])
+            second=next_native_training([first["run_id"]],owner["read_native_training_queue"],interleaved=True)
+            self.assertEqual(second["previous_version"],first["run_id"])
+            self.assertIsNone(next_native_training([first["run_id"],second["run_id"]],owner["read_native_training_queue"],interleaved=True))
+            self.assertIsNone(next_native_training([],owner["read_native_training_queue"],interleaved=True,denied=first["dataset_version"]))
+        from learning_asset_contract import LearningAssetContractError
+        with self.assertRaises(LearningAssetContractError):
+            compose_direct_native_owner(None,legacy,sources=[],model_plans=[],batch_size=16,
+                dev_versions={},checkpoint_manifests={model:"c"*64})
