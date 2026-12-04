@@ -1838,7 +1838,7 @@ def direct_source_right(root,source,model,purpose,read_rights):
     if purpose=="local_learning" and pinned_local_jev_source(source,model):
         return {"schema":"gace.public-license-evidence/v1","binding":binding,
                 "license":"Apache-2.0",
-                "source_url":"https://huggingface.co/datasets/"+SARGEDEV_REPO+"/tree/"+SARGEDEV_REVISION,
+                "source_url":"https://huggingface.co/datasets/"+binding["source"]["repo"]+"/tree/"+binding["source"]["revision"],
                 "evidence_ref":"https://github.com/G-ACE-inc/server-core/issues/380#issuecomment-7407251634"}
     try:
         raw_grant=read_rights(binding)
