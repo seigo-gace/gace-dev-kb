@@ -71,11 +71,28 @@ def build_candidate(seed):
         gold=oracle(code)
         if kind=="choice":
             answer=encoded(gold).decode()
+            # Same JSON result type, with deterministic plausible wrong semantics.
+            # Avoid a unique list/dict/string among integer distractors.
+            alternatives={
+                "python-slice-negative-step": [[a,c,8],[9,b],[8,9,c,b,a]],
+                "python-dict-merge-precedence": [a,c,1000],
+                "python-set-symmetric-difference": [[b],sorted([a,b,c]),sorted([a,b])],
+                "python-enumerate-start": [[[0,a],[1,b]],[[1,a],[2,b]],[[5,a],[6,b]]],
+                "python-bisect-left": [0,2,3],
+                "python-heapq-nsmallest": [sorted([a,b,c])[1:],sorted([a,b,c],reverse=True)[:2],sorted([a,b,c])],
+                "python-negative-divmod": [[-a//7+1,(-a)%7],[-a//7,(-a)%7+1],[-a//7-1,(-a)%7]],
+                "python-json-duplicate-key": [a,c,1000],
+                "python-urllib-query-blank": [{"a":[str(a)]},{"a":[str(a)],"b":[]},{"a":[str(a)],"b":["null"]}],
+                "python-date-leap-day": ["2024-02-28","2024-03-01","2025-03-01"],
+            }[family]
             candidates=[answer]
-            for other in (a,b,c,[],{},None,0):
+            for other in alternatives:
                 value=encoded(other).decode()
-                if value not in candidates:candidates.append(value)
-                if len(candidates)==4:break
+                if type(other) is not type(gold) or value in candidates:
+                    raise ValueError("DECISION_DEV_DISTRACTOR_INVALID")
+                candidates.append(value)
+            if len(candidates)!=4:
+                raise ValueError("DECISION_DEV_DISTRACTOR_INVALID")
             rng.shuffle(candidates)
             question="For this exact Python execution of "+family.removeprefix("python-")+", which JSON result is printed?"
         elif kind=="noul":

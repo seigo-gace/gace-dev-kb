@@ -18,6 +18,11 @@ class DecisionDevCandidateTests(unittest.TestCase):
             kinds[q["kind"]]=kinds.get(q["kind"],0)+1
             value=("true" if a else "false") if type(a) is bool else str(a)
             self.assertIn(value,q["options"])
+            if q["kind"]=="choice":
+                self.assertEqual(len(q["options"]),4)
+                decoded=[json.loads(option) for option in q["options"]]
+                self.assertEqual(len(set(q["options"])),4)
+                self.assertTrue(all(type(option) is type(json.loads(a)) for option in decoded))
         self.assertEqual(kinds,{"choice":10,"noul":10,"score":10})
         self.assertFalse(candidate["semantic_verified"])
         self.assertFalse(candidate["rights_granted"])
