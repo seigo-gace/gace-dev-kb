@@ -26,11 +26,11 @@ class PublicDecisionQueueTests(unittest.TestCase):
                    "previous_version":None if i==0 else "direct-native-sft"+str(i-1)}
                   for i in range(3)]
         source={"repo":"Mapika/decider","revision":DECIDER_REVISION,"file":next(iter(DECIDER_BLOBS)),
-                "file_sha256":"a"*64,"row_count":2}
+                "file_sha256":"a"*64,"row_count":5}
         decision=build_direct_decision_training_plan([source],model,1)["queue"]
         q=ordinary+decision
         completed=[]
-        for expected in (decision[0],decision[1],ordinary[0],ordinary[1],ordinary[2]):
+        for expected in (decision[0],decision[1],decision[2],ordinary[0],decision[3],decision[4],ordinary[1],ordinary[2]):
             self.assertEqual(next_native_training(completed,lambda:q,interleaved=True),expected)
             completed.append(expected.get("run_id",expected["dataset_version"]))
         self.assertIsNone(next_native_training(completed,lambda:q,interleaved=True))

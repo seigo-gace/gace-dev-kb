@@ -2520,11 +2520,16 @@ def next_native_training(completed,read_queue,*,interleaved=False,denied=None):
         return ready[0] if ready else None
     sft=[entry for entry in ready if entry.get("objective")!="decision-v1"]
     decision=[entry for entry in ready if entry.get("objective")=="decision-v1"]
-    # The active dispatch prefers every ready fast-distillation chunk, not
-    # merely the first one. Generation work retains its independent lineage
-    # and may advance if decision preparation is independently denied.
-    # The legacy first-pass observer remains unchanged.
-    preferred=decision[0] if decision else (sft[0] if sft else None)
+    # Fast decision distillation starts first and owns the majority of
+    # dispatches. A bounded generation complement prevents either lineage
+    # waiting for the other corpus to finish. This is scheduling only, not
+    # an optimizer, quality or resource admission decision.
+    if decision and sft:
+        decision_done=sum(e["run_id"] in done for e in queue if e.get("objective")=="decision-v1")
+        sft_done=sum(e["dataset_version"] in done for e in queue if e.get("objective")!="decision-v1")
+        preferred=decision[0] if decision_done<3*(sft_done+1) else sft[0]
+    else:
+        preferred=decision[0] if decision else (sft[0] if sft else None)
     if denied is None:return preferred
     # A rejected preparation is not completion. Only the other objective can
     # advance, under its own unchanged predecessor and independent admission.
