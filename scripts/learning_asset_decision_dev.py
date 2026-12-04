@@ -151,6 +151,12 @@ def screen(candidate,root):
                 or row[0]!="dev-"+sha(encoded([family,candidate["seed"],query]))[:40]):
             raise ValueError("DECISION_DEV_CANDIDATE_BINDING")
         queries.append(query)
+    # A digest of caller-provided answers is not an independent gold receipt.
+    # Rebuild only the small fixed oracle candidate, never execute supplied code
+    # or rescan original training data to establish this binding.
+    canonical = build_candidate(candidate["seed"])
+    if candidate != canonical:
+        raise ValueError("DECISION_DEV_CANDIDATE_BINDING")
     qmap={normalize(q["question"]):i for i,q in enumerate(queries)}
     smap={normalize(q["state"]):i for i,q in enumerate(queries)}
     fmap={normalize(f):i for i,f in enumerate(candidate["families"])}

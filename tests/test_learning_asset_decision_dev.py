@@ -40,3 +40,15 @@ class DecisionDevCandidateTests(unittest.TestCase):
         for candidate in cases:
             with self.assertRaisesRegex(ValueError,"DECISION_DEV_CANDIDATE_BINDING"):
                 screen(candidate,None)
+
+    def test_screen_rejects_rehashed_forged_gold_before_reading_originals(self):
+        candidate=build_candidate(14793)
+        row=candidate["rows"][0]
+        query=json.loads(row[2][1]["content"])
+        answer=json.loads(row[2][2]["content"])["answer"]
+        wrong=next(option for option in query["options"] if option!=answer)
+        row[2][2]["content"]=encoded({"answer":wrong}).decode()
+        row[1]=sha(encoded(row[2]))
+        candidate["rows_sha256"]=sha(encoded(candidate["rows"]))
+        with self.assertRaisesRegex(ValueError,"DECISION_DEV_CANDIDATE_BINDING"):
+            screen(candidate,None)
