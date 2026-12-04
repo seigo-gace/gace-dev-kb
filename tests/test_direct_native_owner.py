@@ -136,7 +136,7 @@ class DirectNativeOwnerTests(unittest.TestCase):
             first=next_native_training([],read,interleaved=True)
             self.assertEqual(first["objective"],"decision-v1")
             done=[first["run_id"]]
-            self.assertNotIn("objective",next_native_training(done,read,interleaved=True))
+            self.assertEqual(next_native_training(done,read,interleaved=True)["objective"],"decision-v1")
             self.assertNotIn("objective",next_native_training(done,read))
 
     def test_unregistered_direct_source_owner_denies_without_raw_keyerror(self):

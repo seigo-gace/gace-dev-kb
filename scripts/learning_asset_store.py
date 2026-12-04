@@ -2279,7 +2279,8 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         # Never scan the candidate store, ask for derived rights or prepare
         # education while a first-pass original remains. The ordinary
         # direct-source path is independent of the old KB candidate store.
-        if completed is not None and any(e["dataset_version"] not in completed for e in base):
+        done=None if completed is None else set(completed)
+        if done is not None and any(e["dataset_version"] not in done for e in base):
             return _json(_dump(base+optional).encode())
         education,_=education_plan()
         return _json(_dump(base+education+optional).encode())
@@ -2519,14 +2520,11 @@ def next_native_training(completed,read_queue,*,interleaved=False,denied=None):
         return ready[0] if ready else None
     sft=[entry for entry in ready if entry.get("objective")!="decision-v1"]
     decision=[entry for entry in ready if entry.get("objective")=="decision-v1"]
-    if not sft or not decision:
-        preferred=ready[0] if ready else None
-    else:
-        sft_done=sum(e["dataset_version"] in done for e in queue if e.get("objective")!="decision-v1")
-        decision_done=sum(e["run_id"] in done for e in queue if e.get("objective")=="decision-v1")
-        # Fast distillation is the primary dispatch when both lanes are equally advanced.
-        # Keep the legacy observation above intact; it is not the active scheduler.
-        preferred=decision[0] if decision_done<=sft_done else sft[0]
+    # The active dispatch prefers every ready fast-distillation chunk, not
+    # merely the first one. Generation work retains its independent lineage
+    # and may advance if decision preparation is independently denied.
+    # The legacy first-pass observer remains unchanged.
+    preferred=decision[0] if decision else (sft[0] if sft else None)
     if denied is None:return preferred
     # A rejected preparation is not completion. Only the other objective can
     # advance, under its own unchanged predecessor and independent admission.
