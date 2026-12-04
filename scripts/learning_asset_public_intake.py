@@ -9,6 +9,9 @@ import json
 import re
 import tempfile
 from itertools import islice
+from functools import lru_cache
+from array import array
+import os
 from pathlib import Path
 from learning_asset_original_intake import GENERIC_SCHEMA, parse, sha
 from learning_asset_contract import LearningAssetContractError
@@ -284,6 +287,75 @@ DECIDER_BLOBS={
 }
 
 
+# SargeDev/jev-distill-corpus-v3 (Apache-2.0), publisher-pinned original train split.
+# https://huggingface.co/datasets/SargeDev/jev-distill-corpus-v3
+SARGEDEV_REPO="SargeDev/jev-distill-corpus-v3"
+SARGEDEV_REVISION="75111a13a8455032f0435050bfc7e0c9026ecfe8"
+SARGEDEV_TRAIN_SHA256="71e3ac5080e7da7d80d0dc867e3b4ac0307e1c3eb2c0843d578417f8510af9d6"
+SARGEDEV_ROWS=655806
+SARGEDEV_TEACHERS={"yuri_v3":"Jev/1.13","yuri_v1":"SargeDev/yuri_v1-32B-unspecified",
+                   "openjev_v2":"ZefanCai/Open-Jev-v2-unspecified"}
+
+def sargedev_messages(original):
+    if (not isinstance(original,dict) or not {"id","kind","options","target","state","question","domain","family","source"}<=set(original)
+            or original["source"] not in SARGEDEV_TEACHERS):
+        fail("PUBLIC_SARGEDEV_ORIGINAL_INVALID")
+    prompt={k:original[k] for k in ("kind","state","question","options")}
+    return [{"role":"user","content":encoded(prompt).decode("utf-8")},
+            {"role":"assistant","content":encoded({"target":original["target"]}).decode("utf-8")}]
+
+
+def source_identity(st):
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def sargedev_offsets(path,identity,expected,expected_rows):
+    # One integrity-checked in-memory row-offset index per unchanged source.
+    # No new file, copy, preprocessing, or full-corpus scan per batch.
+    offsets=array("Q")
+    h=hashlib.sha256()
+    with path.open("rb") as stream:
+        if source_identity(os.fstat(stream.fileno()))!=identity:fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+        while True:
+            offset=stream.tell()
+            line=stream.readline()
+            if not line:break
+            offsets.append(offset);h.update(line)
+        if (source_identity(os.fstat(stream.fileno()))!=identity or source_identity(path.stat())!=identity
+                or len(offsets)!=expected_rows or h.hexdigest()!=expected):
+            fail("PUBLIC_SARGEDEV_SOURCE_HASH_MISMATCH")
+    return offsets
+
+
+def read_sargedev_decision_range(root,source,*,dataset_version,target_model):
+    start,count=source["row_start"],source["row_count"]
+    if (source["repo"]!=SARGEDEV_REPO or source["revision"]!=SARGEDEV_REVISION
+            or source["file"]!="train.jsonl" or source["file_sha256"]!=SARGEDEV_TRAIN_SHA256
+            or target_model!="Qwen/Qwen3.5-4B" or not dataset_version.startswith("direct-native-decision-")
+            or type(start) is not int or type(count) is not int or start<0 or not 1<=count<=1000
+            or start+count>SARGEDEV_ROWS):
+        fail("PUBLIC_SARGEDEV_SOURCE_INVALID")
+    path=native_source_path(root,"public-decision-teacher/"+SARGEDEV_REPO+"/"+SARGEDEV_REVISION+"/train.jsonl")
+    identity=source_identity(path.stat())
+    offsets=sargedev_offsets(path,identity,SARGEDEV_TRAIN_SHA256,SARGEDEV_ROWS)
+    rows=[]
+    with path.open("rb") as stream:
+        if source_identity(os.fstat(stream.fileno()))!=identity:fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+        stream.seek(offsets[start])
+        for index in range(start,start+count):
+            original=parse(stream.readline())
+            messages=sargedev_messages(original)
+            locator={"repo":source["repo"],"revision":source["revision"],"file":source["file"],
+                     "file_sha256":source["file_sha256"],"row_index":index,"source_row_sha256":sha(encoded(original)),"split":"train"}
+            rows.append({"schema":"gace.direct-public-decision/v1","dataset_version":dataset_version,
+                         "student_model":target_model,"teacher_model":SARGEDEV_TEACHERS[original["source"]],
+                         "source_locator":locator,"original":original,"messages":messages})
+        if source_identity(os.fstat(stream.fileno()))!=identity or source_identity(path.stat())!=identity:
+            fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+    return rows
+
+
 def public_decider_messages(original):
     """Ephemeral prompt/label binding; no rewritten source file or registration.
     The decision-only optimizer projects the typed original, not these strings.
@@ -340,6 +412,8 @@ def read_direct_native_training_range(root,source_range,*,dataset_version,target
             or target_model not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")):
         fail("PUBLIC_DIRECT_NATIVE_RANGE_INVALID")
     repo=source_range["repo"]
+    if repo==SARGEDEV_REPO:
+        return read_sargedev_decision_range(root,source_range,dataset_version=dataset_version,target_model=target_model)
     if repo=="Mapika/decider":
         return read_direct_public_decision_range(root,source_range,dataset_version=dataset_version,target_model=target_model)
     if repo not in DIRECT_NATIVE_LICENSES or NATIVE_TEACHER_SOURCES.get(repo)!=(source_range["revision"],source_range["file"]):

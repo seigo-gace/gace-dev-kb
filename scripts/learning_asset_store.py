@@ -2285,7 +2285,7 @@ def build_direct_decision_training_plan(sources,model_plan,batch_size):
     """Original Decider file ranges, one decision-head lineage, no registration.
     DEV digest and source rights must be supplied by the existing owners.
     """
-    from learning_asset_public_intake import DECIDER_REVISION,DECIDER_BLOBS
+    from learning_asset_public_intake import DECIDER_REVISION,DECIDER_BLOBS,SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256,SARGEDEV_ROWS
     if (not isinstance(sources,list) or not sources or type(batch_size) is not int or not 1<=batch_size<=128
             or not isinstance(model_plan,dict) or set(model_plan)!={"target_model","dev_holdout_digest","memory_reservation_bytes"}
             or model_plan["target_model"]!="Qwen/Qwen3.5-4B"):
@@ -2293,12 +2293,15 @@ def build_direct_decision_training_plan(sources,model_plan,batch_size):
     queue=[];selection={};seen=set();previous=None
     for source in sources:
         if (not isinstance(source,dict) or set(source)!={"repo","revision","file","file_sha256","row_count"}
-                or source["repo"]!="Mapika/decider" or source["revision"]!=DECIDER_REVISION
-                or source["file"] not in DECIDER_BLOBS or source["file"] in seen
+                or not ((source["repo"]=="Mapika/decider" and source["revision"]==DECIDER_REVISION and source["file"] in DECIDER_BLOBS)
+                        or (source["repo"]==SARGEDEV_REPO and source["revision"]==SARGEDEV_REVISION
+                            and source["file"]=="train.jsonl" and source["file_sha256"]==SARGEDEV_TRAIN_SHA256
+                            and type(source["row_count"]) is int and source["row_count"]<=SARGEDEV_ROWS))
+                or (source["repo"],source["file"]) in seen
                 or not isinstance(source["file_sha256"],str) or not re.fullmatch(r"[a-f0-9]{64}",source["file_sha256"])
                 or type(source["row_count"]) is not int or source["row_count"]<=0):
             fail("LEARNING_NATIVE_PLAN_INVALID")
-        seen.add(source["file"])
+        seen.add((source["repo"],source["file"]))
         for start in range(0,source["row_count"],batch_size):
             span={**source,"row_start":start,"row_count":min(batch_size,source["row_count"]-start)}
             key=sha(_dump([model_plan,previous,span]).encode())[:40]

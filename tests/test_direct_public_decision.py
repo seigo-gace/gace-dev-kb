@@ -22,3 +22,32 @@ class DirectPublicDecisionTests(unittest.TestCase):
             self.assertEqual(row["source_locator"]["source_row_sha256"],intake.sha(intake.encoded(original)))
             self.assertEqual(path.read_bytes(),raw)
             self.assertFalse(root.exists())
+
+    def test_sargedev_direct_distribution_and_cached_original_offsets(self):
+        from learning_asset_contract import LearningAssetContractError
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)/"G-ACE-KB"
+            path=root.parent/"deep-qwen-public-datasets"/"public-decision-teacher"/"SargeDev"/"jev-distill-corpus-v3"/intake.SARGEDEV_REVISION/"train.jsonl"
+            path.parent.mkdir(parents=True)
+            original={"id":"x","kind":"noul","state":"exact text","question":"ready?","options":["false","true"],"target":[.13,.87],"domain":"test","family":"technical","source":"yuri_v3"}
+            raw=b"".join((json.dumps({**original,"id":str(i)})+"\n").encode() for i in range(3))
+            path.write_bytes(raw)
+            sha=hashlib.sha256(raw).hexdigest()
+            source={"repo":intake.SARGEDEV_REPO,"revision":intake.SARGEDEV_REVISION,"file":"train.jsonl","file_sha256":sha,"row_start":1,"row_count":1}
+            args={"dataset_version":"direct-native-decision-fixture","target_model":"Qwen/Qwen3.5-4B"}
+            intake.sargedev_offsets.cache_clear()
+            with patch.object(intake,"SARGEDEV_TRAIN_SHA256",sha),patch.object(intake,"SARGEDEV_ROWS",3):
+                row=intake.read_direct_native_training_range(root,source,**args)[0]
+                self.assertEqual(row["original"],{**original,"id":"1"})
+                self.assertEqual(json.loads(row["messages"][1]["content"]),{"target":[.13,.87]})
+                self.assertEqual(row["teacher_model"],"Jev/1.13")
+                row2=intake.read_direct_native_training_range(root,{**source,"row_start":2},**args)[0]
+                self.assertEqual(row2["source_locator"]["row_index"],2)
+                self.assertEqual(intake.sargedev_offsets.cache_info().hits,1)
+                with self.assertRaises(LearningAssetContractError):
+                    intake.read_direct_native_training_range(root,{**source,"file":"test.jsonl"},**args)
+                path.write_bytes(raw+b"\n")
+                with self.assertRaises(LearningAssetContractError):
+                    intake.read_direct_native_training_range(root,source,**args)
+            self.assertFalse(root.exists())
+            intake.sargedev_offsets.cache_clear()

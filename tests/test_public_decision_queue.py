@@ -54,3 +54,15 @@ class PublicDecisionQueueTests(unittest.TestCase):
         with self.assertRaises(LearningAssetContractError):
             next_native_training(done,lambda:q,interleaved=True,denied=decision[1]["dataset_version"])
         self.assertIsNone(next_native_training([],lambda:sft,interleaved=True,denied=sft[0]["dataset_version"]))
+
+    def test_sargedev_train_only_and_existing_lineage(self):
+        import learning_asset_public_intake as intake
+        from learning_asset_contract import LearningAssetContractError
+        model={"target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"b"*64,"memory_reservation_bytes":24*1024**3}
+        source={"repo":intake.SARGEDEV_REPO,"revision":intake.SARGEDEV_REVISION,"file":"train.jsonl",
+                "file_sha256":intake.SARGEDEV_TRAIN_SHA256,"row_count":3}
+        plan=build_direct_decision_training_plan([source],model,2)
+        self.assertEqual(len(plan["queue"]),2)
+        self.assertEqual(sum(s["row_count"] for s in plan["direct_sources_by_version"].values()),3)
+        with self.assertRaises(LearningAssetContractError):
+            build_direct_decision_training_plan([{**source,"file":"test_set_30k.jsonl"}],model,2)
