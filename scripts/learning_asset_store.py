@@ -2524,7 +2524,9 @@ def next_native_training(completed,read_queue,*,interleaved=False,denied=None):
     else:
         sft_done=sum(e["dataset_version"] in done for e in queue if e.get("objective")!="decision-v1")
         decision_done=sum(e["run_id"] in done for e in queue if e.get("objective")=="decision-v1")
-        preferred=decision[0] if decision_done<sft_done else sft[0]
+        # Fast distillation is the primary dispatch when both lanes are equally advanced.
+        # Keep the legacy observation above intact; it is not the active scheduler.
+        preferred=decision[0] if decision_done<=sft_done else sft[0]
     if denied is None:return preferred
     # A rejected preparation is not completion. Only the other objective can
     # advance, under its own unchanged predecessor and independent admission.

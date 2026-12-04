@@ -30,7 +30,7 @@ class PublicDecisionQueueTests(unittest.TestCase):
         decision=build_direct_decision_training_plan([source],model,1)["queue"]
         q=ordinary+decision
         completed=[]
-        for expected in (ordinary[0],decision[0],ordinary[1],decision[1],ordinary[2]):
+        for expected in (decision[0],ordinary[0],decision[1],ordinary[1],ordinary[2]):
             self.assertEqual(next_native_training(completed,lambda:q,interleaved=True),expected)
             completed.append(expected.get("run_id",expected["dataset_version"]))
         self.assertIsNone(next_native_training(completed,lambda:q,interleaved=True))
@@ -47,10 +47,11 @@ class PublicDecisionQueueTests(unittest.TestCase):
                 "file_sha256":"a"*64,"row_count":2}
         decision=build_direct_decision_training_plan([source],model,1)["queue"]
         q=sft+decision
-        self.assertEqual(next_native_training([],lambda:q,interleaved=True,denied=sft[0]["dataset_version"]),decision[0])
-        done=[sft[0]["dataset_version"]]
-        self.assertEqual(next_native_training(done,lambda:q,interleaved=True,denied=decision[0]["dataset_version"]),sft[1])
-        self.assertEqual(next_native_training(done,lambda:q,interleaved=True),decision[0])
+        self.assertEqual(next_native_training([],lambda:q,interleaved=True),decision[0])
+        self.assertEqual(next_native_training([],lambda:q,interleaved=True,denied=decision[0]["dataset_version"]),sft[0])
+        done=[decision[0]["run_id"]]
+        self.assertEqual(next_native_training(done,lambda:q,interleaved=True,denied=sft[0]["dataset_version"]),decision[1])
+        self.assertEqual(next_native_training(done,lambda:q,interleaved=True),sft[0])
         with self.assertRaises(LearningAssetContractError):
             next_native_training(done,lambda:q,interleaved=True,denied=decision[1]["dataset_version"])
         self.assertIsNone(next_native_training([],lambda:sft,interleaved=True,denied=sft[0]["dataset_version"]))
