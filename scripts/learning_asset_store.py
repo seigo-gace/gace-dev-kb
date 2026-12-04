@@ -1821,6 +1821,20 @@ def direct_source_right(root,source,model,purpose,read_rights):
     if purpose=="external_teacher_transmission":
         binding["provider"]="deepseek/deepseek-v4.1-flash-1017"
     elif purpose!="local_learning":fail("LEARNING_DIRECT_SOURCE_RIGHT_DENIED")
+    # Master explicitly authorized local use of the already collected public
+    # assets. For this exact publisher-pinned Apache-2.0 train source, the
+    # verified license is the evidence: do not require a second internal grant.
+    # This is not an owner receipt and does not authorize external transmission,
+    # other files/revisions/models, or deployment. The reader verifies the
+    # actual file digest before supplying any rows.
+    from learning_asset_public_intake import SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256
+    if (purpose=="local_learning" and model=="Qwen/Qwen3.5-4B" and
+            binding["source"]=={"repo":SARGEDEV_REPO,"revision":SARGEDEV_REVISION,
+                               "file":"train.jsonl","file_sha256":SARGEDEV_TRAIN_SHA256}):
+        return {"schema":"gace.public-license-evidence/v1","binding":binding,
+                "license":"Apache-2.0",
+                "source_url":"https://huggingface.co/datasets/"+SARGEDEV_REPO+"/tree/"+SARGEDEV_REVISION,
+                "evidence_ref":"https://github.com/G-ACE-inc/server-core/issues/380#issuecomment-7407251634"}
     try:
         raw_grant=read_rights(binding)
     except KeyError as exc:
@@ -1881,7 +1895,7 @@ def read_direct_teacher_case_input(root,model,version,case_id,review_digest,dev_
 
 def read_direct_original_batch(root,selection,*,read_rights,normalize_rows):
     """Authorize one original source, not thousands of registered KB rows.
-    The existing authenticated rights owner must return the exact source grant.
+    Use the pinned public-license evidence for approved local use, otherwise the existing owner grant.
     """
     import time
     from learning_asset_public_intake import read_direct_native_training_range
