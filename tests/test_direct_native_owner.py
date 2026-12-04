@@ -63,7 +63,9 @@ class DirectNativeOwnerTests(unittest.TestCase):
         owner=compose_direct_native_owner(None,legacy,sources=[{"repo":repo,"revision":rev,"file":file,"file_sha256":"c"*64,"row_count":3}],
           model_plans=[{"target_model":model,"dev_holdout_digest":dd,"memory_reservation_bytes":24*1024**3}],
           batch_size=2,dev_versions={model:"old-dev"},checkpoint_manifests={model:"d"*64})
-        queue=owner["read_native_training_queue"]()
+        # The current scheduler supplies explicit completed progress; do not
+        # enter the unrelated legacy education-store path in this fixture.
+        queue=owner["read_native_training_queue"]([])
         self.assertEqual(len(queue),2)
         for item in queue:
             v=item["dataset_version"];req={"dataset_version":v,"target_model":model,"dev_holdout_digest":dd}
