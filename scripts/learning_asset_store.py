@@ -1821,7 +1821,13 @@ def direct_source_right(root,source,model,purpose,read_rights):
     if purpose=="external_teacher_transmission":
         binding["provider"]="deepseek/deepseek-v4.1-flash-1017"
     elif purpose!="local_learning":fail("LEARNING_DIRECT_SOURCE_RIGHT_DENIED")
-    grant=_json(_dump(read_rights(binding)).encode())
+    try:
+        raw_grant=read_rights(binding)
+    except KeyError as exc:
+        # A source absent from the existing owner's registry is not a grant.
+        # Return the same fail-closed contract denial as an invalid receipt.
+        raise LearningAssetContractError("LEARNING_DIRECT_SOURCE_RIGHT_DENIED") from exc
+    grant=_json(_dump(raw_grant).encode())
     def validate(value):
         fields={"schema","binding","receipt_id","owner_id","evidence_sha256","issued_at","expires_at","revocation_state","decision"}
         if (not isinstance(value,dict) or set(value)!=fields or value["schema"]!="gace.rights-confirmation.v1"

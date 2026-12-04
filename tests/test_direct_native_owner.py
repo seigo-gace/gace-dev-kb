@@ -135,3 +135,22 @@ class DirectNativeOwnerTests(unittest.TestCase):
             done=[first["dataset_version"]]
             self.assertEqual(next_native_training(done,read,interleaved=True)["objective"],"decision-v1")
             self.assertNotIn("objective",next_native_training(done,read))
+
+    def test_unregistered_direct_source_owner_denies_without_raw_keyerror(self):
+        from learning_asset_store import direct_source_right
+        from learning_asset_contract import LearningAssetContractError
+        model="Qwen/Qwen3.5-4B"
+        source={"repo":"unregistered/source","revision":"a"*40,
+                "file":"train.jsonl","file_sha256":"b"*64}
+        registry={}
+        def read_rights(binding):
+            return registry[binding["source"]["repo"]]
+        with self.assertRaisesRegex(LearningAssetContractError,
+                                    "LEARNING_DIRECT_SOURCE_RIGHT_DENIED"):
+            direct_source_right(None,source,model,"local_learning",read_rights)
+        self.assertEqual(registry,{})
+        # An unrelated owner runtime failure must not be mistaken for a grant.
+        def broken_owner(binding):
+            raise RuntimeError("OWNER_UNAVAILABLE")
+        with self.assertRaisesRegex(RuntimeError,"OWNER_UNAVAILABLE"):
+            direct_source_right(None,source,model,"local_learning",broken_owner)
