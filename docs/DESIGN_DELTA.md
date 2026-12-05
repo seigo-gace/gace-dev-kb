@@ -642,3 +642,13 @@ This capability is intentionally built and real-E2E-verified inside `gace-dev-kb
 ### Applying branch
 
 `feat/chat-github-kb-bridge-20261006`
+
+
+## 2026-11-28 - isolated DebugAI distillation candidate intake
+
+- The existing G-ACE Dev KB and MVS search/Current remain authoritative. Learning candidates live outside Git and the search corpus under the configured KB root data/learning/learning-assets.sqlite3. This is an embedded SQLite transaction file, not another service, search engine, or Current.
+- learning_asset_contract.py retains candidate-only validation, unconditional rights-ledger NOT_CONNECTED, and public export denial. learning_asset_store.py owns ZIP/manifest validation, source line SHA, local registration, cross-version case/group/origin/prompt collision checks, original ZIP and index in a single durable transaction, idempotent retry, and readback. The pre-intake-only boundary is extended to candidate storage, not execution authority.
+- Original bytes are retained once per version. Metadata binds archive/member/line and SHA. Candidate and evaluation records are not indexed. Evaluation records cannot be returned by candidate lookup; training-input projects only SFT/recovery observations without reference labels. No teacher call, training, status elevation or external/public data export is enabled.
+- Conflicting same-version bytes and cross-version split collisions are rejected. SQLite rollback protects interrupted writes; repeating registration with the verified original triggers recovery if a hot journal remains. verify reopens read-only.
+- Local operator entry: python -B scripts/learning_asset_store.py --kb-root <existing-kb-root> register --archive <local-zip> --sha256 <expected-sha256>; get --id debugai-v0.3:orch-01; get --id debugai-v0.3:orch-01 --view training-input; verify. The input view is data retrieval, not permission to execute models.
+- Trusted rights ledger, independent verification, teacher/student execution, model adoption, and Gserver query integration remain separate and unconnected. Actual learning data is never committed.

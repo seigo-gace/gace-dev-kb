@@ -37,6 +37,8 @@ gace-dev-kb/
 │  ├─ import_modulecatalog_reusable_export.py
 │  ├─ import_reusable_asset_bundle.py
 │  ├─ accept_modulecatalog_delivery.py
+│  ├─ learning_asset_contract.py
+│  ├─ learning_asset_store.py
 │  ├─ enrich_modulecatalog_search_corpus.py
 │  ├─ copy_preserved_kb_runtime_corpus.py
 │  ├─ prefix_modulecatalog_runtime_links.py
@@ -75,6 +77,8 @@ gace-dev-kb/
 │  ├─ test_import_modulecatalog_reusable_export.py
 │  ├─ test_import_reusable_asset_bundle.py
 │  ├─ test_accept_modulecatalog_delivery.py
+│  ├─ test_learning_asset_contract.py
+│  ├─ test_learning_asset_store.py
 │  ├─ test_replace_modulecatalog_reusable_snapshot.py
 │  ├─ test_enrich_modulecatalog_search_corpus.py
 │  ├─ test_copy_preserved_kb_runtime_corpus.py
