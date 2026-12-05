@@ -1950,7 +1950,10 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
     def batch(job):
         fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
                 "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
-        if not isinstance(job,dict) or set(job)!=fields:
+        decision=isinstance(job,dict) and isinstance(job.get("params"),dict) and job["params"].get("objective")=="decision-v1"
+        if not isinstance(job,dict) or (set(job)!=fields and not
+                (decision and job.get("dataset_version","").startswith("direct-native-decision-")
+                 and set(job)==fields-{"memory_reservation_bytes"})):
             fail("LEARNING_FORMAL_JOB_BINDING")
         selected=read_selection(_json(_dump(job).encode()))
         selection_fields={"packet_digest","dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
@@ -2341,8 +2344,13 @@ def build_direct_decision_training_plan(sources,model_plan,batch_size):
     """
     from learning_asset_public_intake import DECIDER_REVISION,DECIDER_BLOBS,SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256,SARGEDEV_ROWS
     if (not isinstance(sources,list) or not sources or type(batch_size) is not int or not 1<=batch_size<=128
-            or not isinstance(model_plan,dict) or set(model_plan)!={"target_model","dev_holdout_digest","memory_reservation_bytes"}
-            or model_plan["target_model"]!="Qwen/Qwen3.5-4B"):
+            or not isinstance(model_plan,dict) or set(model_plan) not in
+                ({"target_model","dev_holdout_digest"},{"target_model","dev_holdout_digest","memory_reservation_bytes"})
+            or model_plan["target_model"]!="Qwen/Qwen3.5-4B"
+            or not isinstance(model_plan["dev_holdout_digest"],str)
+            or not re.fullmatch(r"[a-f0-9]{64}",model_plan["dev_holdout_digest"])
+            or ("memory_reservation_bytes" in model_plan and
+                (type(model_plan["memory_reservation_bytes"]) is not int or not 0<model_plan["memory_reservation_bytes"]<34*1024**3))):
         fail("LEARNING_NATIVE_PLAN_INVALID")
     queue=[];selection={};seen=set();previous=None
     for source in sources:
@@ -2528,19 +2536,21 @@ def next_native_training(completed,read_queue,*,interleaved=False,denied=None):
     fields={"dataset_version","target_model","dev_holdout_digest","memory_reservation_bytes"}
     seen=set();seen_runs=set();previous_by_model={}
     decision_fields=fields|{"previous_version","objective","run_id"}
+    decision_live_fields=decision_fields-{"memory_reservation_bytes"}
     decision_lane_started=False
     education_lane_started=False
     for entry in queue:
-        if (not isinstance(entry,dict) or set(entry) not in (fields,fields|{"previous_version"},decision_fields) or
+        if (not isinstance(entry,dict) or set(entry) not in
+                (fields,fields|{"previous_version"},decision_fields,decision_live_fields) or
             entry["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct") or
             not isinstance(entry["dev_holdout_digest"],str) or
             not re.fullmatch("[a-f0-9]{64}",entry["dev_holdout_digest"]) or
-            type(entry["memory_reservation_bytes"]) is not int or
-            not 0<entry["memory_reservation_bytes"]<34*1024**3):
+            ("memory_reservation_bytes" in entry and
+             (type(entry["memory_reservation_bytes"]) is not int or not 0<entry["memory_reservation_bytes"]<34*1024**3))):
             fail("LEARNING_NATIVE_QUEUE_INVALID")
         _id(entry["dataset_version"])
         model=entry["target_model"]
-        decision=set(entry)==decision_fields
+        decision=set(entry) in (decision_fields,decision_live_fields)
         # The first-pass completion reader relies on SFT ranges preceding all optional decision ranges.
         if decision_lane_started and not decision:fail("LEARNING_NATIVE_QUEUE_PREDECESSOR_INVALID")
         decision_lane_started=decision_lane_started or decision

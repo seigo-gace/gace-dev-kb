@@ -19,6 +19,27 @@ class PublicDecisionQueueTests(unittest.TestCase):
         self.assertEqual(next_native_training([],lambda:[legacy]+q),legacy)
         self.assertEqual(next_native_training(["direct-native-sft"],lambda:[legacy]+q),q[0])
 
+    def test_decision_queue_allows_new_plan_without_memory_reservation(self):
+        from learning_asset_contract import LearningAssetContractError
+        model={"target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"b"*64}
+        source={"repo":"Mapika/decider","revision":DECIDER_REVISION,"file":next(iter(DECIDER_BLOBS)),
+                "file_sha256":"a"*64,"row_count":3}
+        new=build_direct_decision_training_plan([source],model,2)
+        queue=new["queue"]
+        self.assertTrue(all("memory_reservation_bytes" not in e for e in queue))
+        self.assertEqual(next_native_training([],lambda:queue,interleaved=True),queue[0])
+        self.assertEqual(next_native_training([queue[0]["run_id"]],lambda:queue),queue[1])
+        # Historical plan identity and IDs stay exactly as before.
+        legacy_model={**model,"memory_reservation_bytes":14*1024**3}
+        legacy=build_direct_decision_training_plan([source],legacy_model,2)
+        from learning_asset_store import _dump,sha
+        span={**source,"row_start":0,"row_count":2}
+        expected="decision-"+sha(_dump([legacy_model,None,span]).encode())[:40]
+        self.assertEqual(legacy["queue"][0]["run_id"],expected)
+        self.assertEqual(next_native_training([],lambda:legacy["queue"]),legacy["queue"][0])
+        with self.assertRaises(LearningAssetContractError):
+            next_native_training([],lambda:[{**model,"dataset_version":"direct-native-sft"}])
+
     def test_independent_lineages_keep_legacy_first_pass_observation(self):
         model={"target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"b"*64,
                "memory_reservation_bytes":24*1024**3}
