@@ -404,7 +404,7 @@ def read_direct_public_decision_range(root,source,*,dataset_version,target_model
     expected,size=DECIDER_BLOBS[source["file"]]
     before=path.stat()
     raw=path.read_bytes()
-    if len(raw)!=size or hashlib.sha1(("blob "+str(size)+"\\0").encode()+raw).hexdigest()!=expected or hashlib.sha256(raw).hexdigest()!=source["file_sha256"]:
+    if len(raw)!=size or hashlib.sha1(("blob "+str(size)+"\0").encode()+raw).hexdigest()!=expected or hashlib.sha256(raw).hexdigest()!=source["file_sha256"]:
         fail("PUBLIC_DECIDER_SOURCE_HASH_MISMATCH")
     start=source["row_start"];count=source["row_count"];result=[]
     for index,line in enumerate(islice(raw.splitlines(),start,start+count),start):
