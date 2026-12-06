@@ -559,6 +559,30 @@ class CoreTransportTests(unittest.TestCase):
         self.assertEqual(attempts.call_count,5)
         self.assertEqual(sleeps,[2,4,8,16])
 
+    def test_owner_startup_unavailable_reconnects_without_rpc(self):
+        from unittest.mock import Mock
+        code = "TRAINING_KB_SESSION_UNAVAILABLE"
+        source, sink = io.BytesIO(), io.BytesIO()
+        transport.write_frame(source, {"schema": transport.SCHEMA,
+            "state": "REJECTED", "error": code})
+        source.seek(0)
+        session = transport.CoreSession(pathlib.Path("."))
+        with patch.object(session, "call") as rpc:
+            with self.assertRaisesRegex(LearningAssetContractError, "^"+code+"$"):
+                session.serve(source, sink)
+            rpc.assert_not_called()
+        self.assertEqual(sink.getvalue(), b"")
+        attempts = Mock(side_effect=[LearningAssetContractError(code),
+                                     LearningAssetContractError("LEARNING_CORE_AUTHORITY_HASH_MISMATCH")])
+        sleeps = []
+        with self.assertRaisesRegex(LearningAssetContractError, "AUTHORITY_HASH_MISMATCH"):
+            transport.supervise(pathlib.Path("."), "a"*64, connect_once=attempts,
+                                sleep=sleeps.append, clock=lambda:0)
+        self.assertEqual(sleeps, [2])
+        self.assertEqual(attempts.call_count, 2)
+        for call in attempts.call_args_list:
+            self.assertEqual(call.kwargs, {"authority_sha256": "a"*64})
+
     def test_owner_rejection_does_not_trigger_retry(self):
         from unittest.mock import Mock
         for code in ("TRAINING_KB_SESSION_ALREADY_CONNECTED","TRAINING_KB_SESSION_NOT_CONFIGURED",

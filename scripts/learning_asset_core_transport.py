@@ -324,6 +324,8 @@ class CoreSession:
     def serve(self, source, sink):
         ready=read_frame(source, allow_eof=True)
         if isinstance(ready,dict) and set(ready)=={"schema","state","error"} and ready["schema"]==SCHEMA and ready["state"]=="REJECTED":
+            if ready["error"] == "TRAINING_KB_SESSION_UNAVAILABLE":
+                fail("TRAINING_KB_SESSION_UNAVAILABLE")
             if ready["error"] in ("TRAINING_KB_SESSION_ALREADY_CONNECTED","TRAINING_KB_SESSION_NOT_CONFIGURED",
                                   "TRAINING_OWNER_PEER_INVALID","TRAINING_OWNER_PROTOCOL_INVALID"):
                 fail(ready["error"])
@@ -423,6 +425,7 @@ def connect(root, *, authority_sha256=None, probe=False):
 
 
 RECONNECT_CODES = {"LEARNING_CORE_SESSION_CLOSED", "LEARNING_CORE_TRANSPORT_FAILED",
+                   "TRAINING_KB_SESSION_UNAVAILABLE",
                    "LEARNING_CORE_SESSION_NOT_READY", "LEARNING_CORE_FRAME_INVALID"}
 
 
