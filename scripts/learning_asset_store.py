@@ -666,8 +666,10 @@ def _validate_direct_case_teacher_packet(packet):
             or packet["candidate_digest"]!=_case_teacher_digest({k:v for k,v in packet.items() if k!="candidate_digest"})):
         fail("LEARNING_CASE_TEACHER_PACKET_INVALID")
     source,answer=packet["source"],packet["teacher_answer"]
-    if (not isinstance(source,dict) or source.get("schema")!="gace.kb.original-candidate-review-input.v1"
-            or source.get("authority")!="CANDIDATE_REVIEW_ONLY" or source.get("execution_authorized") is not False
+    if (not isinstance(source,dict) or (source.get("schema"),source.get("authority")) not in
+            (("gace.kb.original-candidate-review-input.v1","CANDIDATE_REVIEW_ONLY"),
+             ("gace.direct-native-review/v1","DIRECT_ORIGINAL_READ_ONLY"))
+            or source.get("execution_authorized") is not False
             or source.get("kind") not in ("sft","recovery")
             or source.get("review_sha256")!=_case_teacher_digest({k:v for k,v in source.items() if k!="review_sha256"})):
         fail("LEARNING_CASE_TEACHER_SOURCE_INVALID")
@@ -688,6 +690,14 @@ def _validate_direct_case_teacher_packet(packet):
             or b["case_teacher_effect_id"]!="case-teacher-direct-"+_case_teacher_digest(
                 ["direct-teacher-v1",{k:b[k] for k in keys},b["request_digest"]])):
         fail("LEARNING_CASE_TEACHER_TRAJECTORY_BINDING")
+    if source["schema"]=="gace.direct-native-review/v1":
+        if (b["target_model"]!="Qwen/Qwen3.5-4B" or source.get("kind")!="sft"
+                or not isinstance(source.get("dataset_version"),str)
+                or not source["dataset_version"].startswith("direct-native-")
+                or source["dataset_version"].startswith("direct-native-decision-")
+                or source.get("asset_id")!=source.get("case_id")
+                or not re.fullmatch(r"native-[a-f0-9]{64}",source.get("case_id",""))):
+            fail("LEARNING_CASE_TEACHER_NATIVE_WEIGHT_BINDING")
     return source,b["target_model"]
 
 
@@ -840,15 +850,25 @@ def read_case_teacher_rubric(root,packet,*,read_rights,read_case_rubric,read_nat
         # Before any paid effect, the same owner may read the existing
         # independent rubric by exact source identity and current local right.
         # This lookup issues no grant, teacher request or verification receipt.
-        if (set(packet)!={"schema","asset_id","target_model","source_review_sha256"}
+        fields={"schema","asset_id","target_model","source_review_sha256"}
+        if (set(packet) not in (fields,fields|{"source"})
                 or not _case_teacher_hash(packet["source_review_sha256"])
                 or packet["target_model"] not in ("Qwen/Qwen3.5-4B","Qwen/Qwen2.5-Coder-7B-Instruct")):
             fail("LEARNING_CASE_TEACHER_RUBRIC_SOURCE_INVALID")
         _id(packet["asset_id"])
-        reviews,_=_read_rights_bound_practice(root,[packet["asset_id"]],packet["target_model"],read_rights)
-        if len(reviews)!=1 or reviews[0]["review_sha256"]!=packet["source_review_sha256"]:
-            fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
-        source=reviews[0]
+        if "source" in packet:
+            source=packet["source"]
+            if (not isinstance(source,dict) or source.get("schema")!="gace.direct-native-review/v1"
+                    or packet["target_model"]!="Qwen/Qwen3.5-4B"
+                    or source.get("asset_id")!=packet["asset_id"]
+                    or source.get("review_sha256")!=packet["source_review_sha256"]):
+                fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+            _check_case_source(root,source,packet["target_model"],read_rights,read_native_source)
+        else:
+            reviews,_=_read_rights_bound_practice(root,[packet["asset_id"]],packet["target_model"],read_rights)
+            if len(reviews)!=1 or reviews[0]["review_sha256"]!=packet["source_review_sha256"]:
+                fail("LEARNING_CASE_TEACHER_SOURCE_CHANGED")
+            source=reviews[0]
     else:
         source,model=_validate_case_teacher_packet(packet)
         _check_case_source(root,source,model,read_rights,read_native_source)
@@ -1010,7 +1030,10 @@ def _bind_case_teacher_formal_row(stored,row):
         fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
     packet=_json(raw["packet_json"].encode())
     source,model=_validate_case_teacher_packet(packet)
-    if education and (packet.get("schema")!="gace.dq.teacher-candidate-return/v2" or source.get("schema")!="gace.direct-native-review/v1" or row.get("provenance")!="case_teacher_verified"):
+    if education and (source.get("schema")!="gace.direct-native-review/v1"
+            or (packet.get("schema"),row.get("provenance")) not in
+                (("gace.dq.teacher-candidate-return/v2","case_teacher_verified"),
+                 ("gace.dq.teacher-candidate-return/v3","case_teacher_direct_verified"))):
         fail("LEARNING_CASE_TEACHER_FORMAL_BINDING")
     receipt=_json(raw["verification_json"].encode())
     _validate_case_teacher_verification(packet,receipt)
@@ -2184,7 +2207,7 @@ def native_education_queue_from_store(root,base,legacy,read_dev,*,batch_size):
         raw=stored["local_review_only"].get("teacher_output")
         if not isinstance(raw,dict) or set(raw)!={"packet_json","verification_json"}:continue
         packet=_json(raw["packet_json"].encode())
-        if packet.get("schema")!="gace.dq.teacher-candidate-return/v2" or packet.get("source",{}).get("schema")!="gace.direct-native-review/v1":continue
+        if packet.get("schema") not in ("gace.dq.teacher-candidate-return/v2","gace.dq.teacher-candidate-return/v3") or packet.get("source",{}).get("schema")!="gace.direct-native-review/v1":continue
         source,model=_validate_case_teacher_packet(packet)
         proof=_json(raw["verification_json"].encode())
         _validate_case_teacher_verification(packet,proof)
