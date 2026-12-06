@@ -1,0 +1,2 @@
+# Optional dependency for the existing public Parquet intake, not KB runtime.
+pyarrow==26.0.1
