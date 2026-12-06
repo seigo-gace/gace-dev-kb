@@ -226,7 +226,11 @@ def read_native_teacher_pairs(source, *, repo, revision, source_file, expected_s
     if source.is_symlink() or not source.is_file() or source.name != Path(source_file).name:
         fail("PUBLIC_TEACHER_SOURCE_INVALID")
     before = source.stat()
-    if file_sha(source) != expected_sha:
+    indexed = source_file.endswith(".jsonl")
+    # The existing verified offset-cache mechanism also serves the already
+    # downloaded uncompressed teacher-answer JSONL. CSV/GZIP retain their
+    # original parser and integrity checks; no decompressed copy is created.
+    if not indexed and file_sha(source) != expected_sha:
         fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
     wanted = set(indices) if indices is not None else None
     def selected(rows):
@@ -237,6 +241,18 @@ def read_native_teacher_pairs(source, *, repo, revision, source_file, expected_s
         csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
         with source.open("r", encoding="utf-8-sig", newline="") as stream:
             rows = selected(csv.DictReader(stream))
+    elif indexed:
+        identity=source_identity(before)
+        with source.open("rb") as stream:
+            fd_identity=source_identity(os.fstat(stream.fileno()))
+            if source_identity(source.stat())!=identity:fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+            offsets=sargedev_offsets(source,identity,fd_identity,expected_sha,None,"PUBLIC_INTAKE")
+            positions=range(start,min(start+limit,len(offsets))) if wanted is None else sorted(i for i in wanted if i<len(offsets))
+            rows=[]
+            for i in positions:
+                stream.seek(offsets[i]);rows.append((i,parse(stream.readline())))
+            if source_identity(os.fstat(stream.fileno()))!=fd_identity or source_identity(source.stat())!=identity:
+                fail("PUBLIC_INTAKE_SOURCE_CHANGED")
     else:
         opener = gzip.open if source_file.endswith(".gz") else open
         with opener(source, "rb") as stream:
@@ -309,23 +325,23 @@ def source_identity(st):
     return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
 
-@lru_cache(maxsize=1)
-def sargedev_offsets(path,path_identity,descriptor_identity,expected,expected_rows):
+@lru_cache(maxsize=2)
+def sargedev_offsets(path,path_identity,descriptor_identity,expected,expected_rows,source_label="PUBLIC_SARGEDEV"):
     # One integrity-checked in-memory row-offset index per unchanged source.
     # No new file, copy, preprocessing, or full-corpus scan per batch.
     offsets=array("Q")
     h=hashlib.sha256()
     with path.open("rb") as stream:
         if (source_identity(os.fstat(stream.fileno()))!=descriptor_identity
-                or source_identity(path.stat())!=path_identity):fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+                or source_identity(path.stat())!=path_identity):fail(source_label+"_SOURCE_CHANGED")
         while True:
             offset=stream.tell()
             line=stream.readline()
             if not line:break
             offsets.append(offset);h.update(line)
         if (source_identity(os.fstat(stream.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity
-                or len(offsets)!=expected_rows or h.hexdigest()!=expected):
-            fail("PUBLIC_SARGEDEV_SOURCE_HASH_MISMATCH")
+                or (expected_rows is not None and len(offsets)!=expected_rows) or h.hexdigest()!=expected):
+            fail(source_label+"_SOURCE_HASH_MISMATCH")
     return offsets
 
 

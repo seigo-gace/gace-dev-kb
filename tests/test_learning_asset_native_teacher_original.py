@@ -58,6 +58,28 @@ class NativeTeacherTests(unittest.TestCase):
                 with self.assertRaises(LearningAssetContractError):
                     public.read_native_teacher_pairs(source, **{**kwargs, "expected_sha": "0"*64})
 
+    def test_existing_teacher_jsonl_uses_verified_offsets_and_preserves_original(self):
+        repo="Jackrong/DeepSeek-V4-Distill-8000x"
+        rev,file=public.NATIVE_TEACHER_SOURCES[repo]
+        with tempfile.TemporaryDirectory() as d:
+            source=pathlib.Path(d)/file
+            source.parent.mkdir()
+            rows=[{"input":" q "+str(i),"output":"\\n<think>reason</think>\\nanswer "+str(i)+" ",
+                   "conversations":[{"from":"user","value":" q "+str(i)},{"from":"assistant","value":"\\n<think>reason</think>\\nanswer "+str(i)+" "}],
+                   "meta":{"teacher_model":"deepseek"}} for i in range(8)]
+            source.write_bytes(b"".join(json.dumps(row,ensure_ascii=False).encode()+b"\n" for row in rows))
+            before=source.read_bytes()
+            args=dict(repo=repo,revision=rev,source_file=file,expected_sha=public.file_sha(source))
+            public.sargedev_offsets.cache_clear()
+            self.assertEqual([x["original"] for x in public.read_native_teacher_pairs(source,start=3,limit=2,**args)],rows[3:5])
+            hits=public.sargedev_offsets.cache_info().hits
+            self.assertEqual([x["original"] for x in public.read_native_teacher_pairs(source,indices=[7,1,4],**args)],[rows[i] for i in (1,4,7)])
+            self.assertEqual(public.sargedev_offsets.cache_info().hits,hits+1)
+            self.assertEqual(source.read_bytes(),before)
+            source.write_bytes(before+b"\n")
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_HASH_MISMATCH"):
+                public.read_native_teacher_pairs(source,**args)
+
     def test_existing_kb_indexes_locator_not_teacher_answer(self):
         import learning_asset_store as store
         with tempfile.TemporaryDirectory() as d:
