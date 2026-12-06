@@ -118,6 +118,27 @@ class DirectNativeOwnerTests(unittest.TestCase):
         self.assertIsNone(next_native_training([first["dataset_version"],education["dataset_version"]],read))
         self.assertEqual(legacy["read_native_training_queue"](),[unrelated,education])
 
+    def test_pinned_first_pass_queue_copies_descriptors_without_rebuilding_original_plan(self):
+        from unittest.mock import patch
+        from learning_asset_store import next_native_training
+        from learning_asset_public_intake import SARGEDEV_REPO,SARGEDEV_REVISION,SARGEDEV_TRAIN_SHA256,SARGEDEV_ROWS
+        model="Qwen/Qwen3.5-4B"
+        decision={"sources":[{"repo":SARGEDEV_REPO,"revision":SARGEDEV_REVISION,"file":"train.jsonl","file_sha256":SARGEDEV_TRAIN_SHA256,"row_count":SARGEDEV_ROWS}],
+                  "model_plan":{"target_model":model,"dev_holdout_digest":sha(_dump([]).encode())},
+                  "batch_size":16,"dev_version":"unused"}
+        owner=compose_direct_native_owner(None,{},sources=[],model_plans=[],batch_size=16,dev_versions={},
+            checkpoint_manifests={model:"c"*64},decision=decision)
+        read=owner["read_native_training_queue"]
+        original=read([])
+        self.assertEqual(len(original),(SARGEDEV_ROWS+15)//16)
+        first=original[0].copy(); original[0]["run_id"]="changed"; original.pop()
+        with patch("learning_asset_store._dump",side_effect=AssertionError("static queue reserialization")):
+            fresh=read([])
+            self.assertEqual(fresh[0],first)
+            self.assertEqual(len(fresh),(SARGEDEV_ROWS+15)//16)
+        self.assertEqual(next_native_training([],read,interleaved=True),first)
+        self.assertEqual(next_native_training([first["run_id"]],read,interleaved=True)["previous_version"],first["run_id"])
+
     def test_direct_decision_is_visible_before_full_sft_without_education_scan(self):
         from unittest.mock import patch
         from learning_asset_store import next_native_training

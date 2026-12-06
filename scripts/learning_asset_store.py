@@ -2148,6 +2148,10 @@ def native_education_queue_from_store(root,base,legacy,read_dev,*,batch_size):
             return [],{}
         raise
     plans={e["target_model"]:e for e in base}
+    # A campaign can contain tens of thousands of pinned original ranges.
+    # Membership uses the same exact version/model pair, without rescanning
+    # every range for each verified education candidate.
+    original_versions={(e["dataset_version"],e["target_model"]) for e in base}
     entries=[];selections={};used=set();pending=set()
     previous={model:e["dataset_version"] for model,e in plans.items()}
     with closing(db):
@@ -2185,7 +2189,7 @@ def native_education_queue_from_store(root,base,legacy,read_dev,*,batch_size):
         proof=_json(raw["verification_json"].encode())
         _validate_case_teacher_verification(packet,proof)
         if model not in candidates or len(candidates[model])>=batch_size:continue
-        if not any(e["dataset_version"]==source["dataset_version"] and e["target_model"]==model for e in base):continue
+        if (source["dataset_version"],model) not in original_versions:continue
         record=stored["metadata"]
         binding=rights_readback_binding(record,purpose="local_learning",target_model=model)
         try:
@@ -2254,6 +2258,10 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
     versions={item["dataset_version"]:item for item in plan["queue"]}
     base=[e for e in plan["queue"] if e.get("objective")!="decision-v1"]
     optional=[e for e in plan["queue"] if e.get("objective")=="decision-v1"]
+    base_versions=frozenset(e["dataset_version"] for e in base)
+    # Both lists are private to this composition; all descriptors contain
+    # only scalar values. Return new dicts, not aliases to the pinned plan.
+    first_pass=tuple(base+optional)
     def read_original_dev(version,expected_digest):
         if version not in versions:return legacy["read_independent_dev"](version,expected_digest)
         entry=versions[version];model=entry["target_model"]
@@ -2330,9 +2338,13 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
         # education while a first-pass original remains. The ordinary
         # direct-source path is independent of the old KB candidate store.
         done=None if completed is None else set(completed)
-        if done is not None and any(e["dataset_version"] not in done for e in base):
-            return _json(_dump(base+optional).encode())
+        if done is not None and not base_versions.issubset(done):
+            return [dict(e) for e in first_pass]
         education,_=education_plan()
+        if not education:
+            return [dict(e) for e in first_pass]
+        # Education entries are owner readbacks, not static plan descriptors.
+        # Retain the existing deep copy and canonical validation for them.
         return _json(_dump(base+education+optional).encode())
     return {**legacy,"read_selection":read_selection,"read_independent_dev":read_dev,
             "read_native_training_queue":queue}
