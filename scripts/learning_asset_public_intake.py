@@ -387,13 +387,18 @@ def sargedev_offsets(path,path_identity,descriptor_identity,expected,expected_ro
     return offsets
 
 
-def read_sargedev_decision_range(root,source,*,dataset_version,target_model):
+def iter_sargedev_decision_pages(root,source,*,dataset_version,target_model,page_rows):
+    """Read one pinned range continuously; pages are transport units, not jobs.
+
+    A single original descriptor and cached verified offset index are held for
+    the full range. Each page preserves source order and exact row identities.
+    """
     start,count=source["row_start"],source["row_count"]
     if (source["repo"]!=SARGEDEV_REPO or source["revision"]!=SARGEDEV_REVISION
             or source["file"]!="train.jsonl" or source["file_sha256"]!=SARGEDEV_TRAIN_SHA256
             or target_model!="Qwen/Qwen3.5-4B" or not dataset_version.startswith("direct-native-decision-")
-            or type(start) is not int or type(count) is not int or start<0 or not 1<=count<=1000
-            or start+count>SARGEDEV_ROWS):
+            or type(start) is not int or type(count) is not int or start<0 or count<1
+            or type(page_rows) is not int or page_rows<1 or start+count>SARGEDEV_ROWS):
         fail("PUBLIC_SARGEDEV_SOURCE_INVALID")
     path=native_source_path(root,"public-decision-teacher/"+SARGEDEV_REPO+"/"+SARGEDEV_REVISION+"/train.jsonl")
     # Compare like native stat observations rather than Windows path IDs
@@ -402,10 +407,14 @@ def read_sargedev_decision_range(root,source,*,dataset_version,target_model):
     rows=[]
     with path.open("rb") as stream:
         descriptor_identity=source_identity(os.fstat(stream.fileno()))
-        if source_identity(path.stat())!=path_identity:fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+        def unchanged():
+            if source_identity(os.fstat(stream.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity:
+                fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
+        unchanged()
         offsets=sargedev_offsets(path,path_identity,descriptor_identity,SARGEDEV_TRAIN_SHA256,SARGEDEV_ROWS)
         stream.seek(offsets[start])
         for index in range(start,start+count):
+            if not rows:unchanged()
             original=parse(stream.readline())
             messages=sargedev_messages(original)
             locator={"repo":source["repo"],"revision":source["revision"],"file":source["file"],
@@ -413,9 +422,22 @@ def read_sargedev_decision_range(root,source,*,dataset_version,target_model):
             rows.append({"schema":"gace.direct-public-decision/v1","dataset_version":dataset_version,
                          "student_model":target_model,"teacher_model":SARGEDEV_TEACHERS[original["source"]],
                          "source_locator":locator,"original":original,"messages":messages})
-        if source_identity(os.fstat(stream.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity:
-            fail("PUBLIC_SARGEDEV_SOURCE_CHANGED")
-    return rows
+            if len(rows)==page_rows:
+                unchanged()
+                yield rows
+                rows=[]
+        if rows:
+            unchanged()
+            yield rows
+        unchanged()
+
+
+def read_sargedev_decision_range(root,source,*,dataset_version,target_model):
+    count=source["row_count"]
+    if type(count) is not int or not 1<=count<=1000:
+        fail("PUBLIC_SARGEDEV_SOURCE_INVALID")
+    return [row for page in iter_sargedev_decision_pages(root,source,dataset_version=dataset_version,
+                    target_model=target_model,page_rows=count) for row in page]
 
 
 def public_decider_messages(original):
