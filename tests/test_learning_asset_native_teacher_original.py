@@ -58,6 +58,33 @@ class NativeTeacherTests(unittest.TestCase):
                 with self.assertRaises(LearningAssetContractError):
                     public.read_native_teacher_pairs(source, **{**kwargs, "expected_sha": "0"*64})
 
+    def test_csv_logical_offsets_preserve_bom_quotes_multiline_and_blank_records(self):
+        repo="Banaxi-Tech/Deepseek-V4-Reasoning-Code-2500"
+        rev,file=public.NATIVE_TEACHER_SOURCES[repo]
+        with tempfile.TemporaryDirectory() as d:
+            source=pathlib.Path(d)/file
+            rows=[{"user":f'  問題{i},"quoted"\n',"assistant":f'\r\n<think>思考{i}</think>\n答え  ',"model":"deepseek"} for i in range(12)]
+            with source.open("w",encoding="utf-8-sig",newline="") as stream:
+                writer=csv.DictWriter(stream,fieldnames=list(rows[0]));writer.writeheader()
+                for i,row in enumerate(rows):
+                    writer.writerow(row)
+                    if i==4:stream.write("\r\n")
+            before=source.read_bytes()
+            with source.open("r",encoding="utf-8-sig",newline="") as stream:
+                self.assertEqual(list(csv.DictReader(stream)),rows)
+            args=dict(repo=repo,revision=rev,source_file=file,expected_sha=public.file_sha(source))
+            public.native_csv_offsets.cache_clear()
+            self.assertEqual([x["original"] for x in public.read_native_teacher_pairs(source,start=3,limit=4,**args)],rows[3:7])
+            hit=public.native_csv_offsets.cache_info().hits
+            chosen=public.read_native_teacher_pairs(source,indices=[11,2,6],**args)
+            self.assertEqual([x["original"] for x in chosen],[rows[i] for i in (2,6,11)])
+            self.assertEqual([x["source_locator"]["row_index"] for x in chosen],[2,6,11])
+            self.assertEqual(public.native_csv_offsets.cache_info().hits,hit+1)
+            self.assertEqual(source.read_bytes(),before)
+            source.write_bytes(before.replace(b"deepseek",b"deepseEk",1))
+            with self.assertRaisesRegex(LearningAssetContractError,"SOURCE_HASH_MISMATCH"):
+                public.read_native_teacher_pairs(source,**args)
+
     def test_existing_teacher_jsonl_uses_verified_offsets_and_preserves_original(self):
         repo="Jackrong/DeepSeek-V4-Distill-8000x"
         rev,file=public.NATIVE_TEACHER_SOURCES[repo]

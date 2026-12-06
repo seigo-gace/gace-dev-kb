@@ -228,19 +228,33 @@ def read_native_teacher_pairs(source, *, repo, revision, source_file, expected_s
     before = source.stat()
     indexed = source_file.endswith(".jsonl")
     # The existing verified offset-cache mechanism also serves the already
-    # downloaded uncompressed teacher-answer JSONL. CSV/GZIP retain their
-    # original parser and integrity checks; no decompressed copy is created.
-    if not indexed and file_sha(source) != expected_sha:
+    # downloaded uncompressed teacher-answer JSONL and logical CSV records.
+    # GZIP retains its original parser/integrity check; no copy is created.
+    csv_indexed = source_file.endswith(".csv")
+    if not indexed and not csv_indexed and file_sha(source) != expected_sha:
         fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
     wanted = set(indices) if indices is not None else None
     def selected(rows):
         if wanted is None:
             return list(enumerate(islice(rows, start, start + limit), start))
         return [(i, row) for i, row in enumerate(islice(rows, max(wanted)+1)) if i in wanted]
-    if source_file.endswith(".csv"):
+    if csv_indexed:
         csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
+        identity=source_identity(before)
         with source.open("r", encoding="utf-8-sig", newline="") as stream:
-            rows = selected(csv.DictReader(stream))
+            fd_identity=source_identity(os.fstat(stream.fileno()))
+            if source_identity(source.stat())!=identity:fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+            headers,offsets=native_csv_offsets(source,identity,fd_identity,expected_sha)
+            positions=range(start,min(start+limit,len(offsets))) if wanted is None else sorted(i for i in wanted if i<len(offsets))
+            rows=[]
+            for i in positions:
+                stream.seek(offsets[i])
+                reader=csv.DictReader(iter(stream.readline,""),fieldnames=headers)
+                try:row=next(reader)
+                except StopIteration:fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+                rows.append((i,row))
+            if source_identity(os.fstat(stream.fileno()))!=fd_identity or source_identity(source.stat())!=identity:
+                fail("PUBLIC_INTAKE_SOURCE_CHANGED")
     elif indexed:
         identity=source_identity(before)
         with source.open("rb") as stream:
@@ -323,6 +337,34 @@ def sargedev_messages(original):
 
 def source_identity(st):
     return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
+
+
+@lru_cache(maxsize=2)
+def native_csv_offsets(path,path_identity,descriptor_identity,expected):
+    """Verified logical CSV offsets, preserving quoted multiline records."""
+    import csv
+    h=hashlib.sha256()
+    with path.open("rb") as raw:
+        if source_identity(os.fstat(raw.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity:
+            fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+        for block in iter(lambda:raw.read(1024*1024),b""):h.update(block)
+        if h.hexdigest()!=expected:fail("PUBLIC_INTAKE_SOURCE_HASH_MISMATCH")
+        if source_identity(os.fstat(raw.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity:
+            fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+    offsets=[]
+    with path.open("r",encoding="utf-8-sig",newline="") as stream:
+        if source_identity(os.fstat(stream.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity:
+            fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+        reader=csv.DictReader(iter(stream.readline,""))
+        headers=tuple(reader.fieldnames or ())
+        while True:
+            offset=stream.tell()
+            try:next(reader)
+            except StopIteration:break
+            offsets.append(offset)
+        if source_identity(os.fstat(stream.fileno()))!=descriptor_identity or source_identity(path.stat())!=path_identity:
+            fail("PUBLIC_INTAKE_SOURCE_CHANGED")
+    return headers,tuple(offsets)
 
 
 @lru_cache(maxsize=2)
