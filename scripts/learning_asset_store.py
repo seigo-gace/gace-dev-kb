@@ -2379,7 +2379,7 @@ def compose_direct_native_owner(root,legacy,*,sources,model_plans,batch_size,dev
             "read_native_training_queue":queue}
 
 
-def build_direct_decision_training_plan(sources,model_plan,batch_size):
+def build_direct_decision_training_plan(sources,model_plan,batch_size,*,completed_legacy_prefix=None):
     """Original Decider file ranges, one decision-head lineage, no registration.
     DEV digest and source rights must be supplied by the existing owners.
     """
@@ -2393,6 +2393,14 @@ def build_direct_decision_training_plan(sources,model_plan,batch_size):
             or ("memory_reservation_bytes" in model_plan and
                 (type(model_plan["memory_reservation_bytes"]) is not int or not 0<model_plan["memory_reservation_bytes"]<34*1024**3))):
         fail("LEARNING_NATIVE_PLAN_INVALID")
+    if completed_legacy_prefix is not None:
+        # Explicit migration of the existing committed prefix, never a
+        # dynamic regrouping of a queue whose job IDs are already issued.
+        if (len(sources)!=1 or not isinstance(completed_legacy_prefix,(list,tuple))
+                or len(set(completed_legacy_prefix))!=len(completed_legacy_prefix)
+                or not all(isinstance(v,str) and v.startswith("decision-") for v in completed_legacy_prefix)
+                or not pinned_local_jev_source(sources[0],model_plan["target_model"])):
+            fail("LEARNING_NATIVE_CONTINUOUS_PREFIX_INVALID")
     queue=[];selection={};seen=set();previous=None
     for source in sources:
         if (not isinstance(source,dict) or set(source)!={"repo","revision","file","file_sha256","row_count"}
@@ -2407,13 +2415,26 @@ def build_direct_decision_training_plan(sources,model_plan,batch_size):
         if model_plan["dev_holdout_digest"]==sha(_dump([]).encode()) and not pinned_local_jev_source(source,model_plan["target_model"]):
             fail("LEARNING_FORMAL_DEV_BINDING")
         seen.add((source["repo"],source["file"]))
-        for start in range(0,source["row_count"],batch_size):
-            span={**source,"row_start":start,"row_count":min(batch_size,source["row_count"]-start)}
+        if completed_legacy_prefix is None:
+            spans=((start,min(batch_size,source["row_count"]-start))
+                   for start in range(0,source["row_count"],batch_size))
+        else:
+            consumed=min(len(completed_legacy_prefix)*batch_size,source["row_count"])
+            if len(completed_legacy_prefix)>(source["row_count"]+batch_size-1)//batch_size:
+                fail("LEARNING_NATIVE_CONTINUOUS_PREFIX_INVALID")
+            spans=[(start,min(batch_size,source["row_count"]-start))
+                   for start in range(0,consumed,batch_size)]
+            if consumed<source["row_count"]:
+                spans.append((consumed,source["row_count"]-consumed))
+        for start,count in spans:
+            span={**source,"row_start":start,"row_count":count}
             key=sha(_dump([model_plan,previous,span]).encode())[:40]
             version="direct-native-decision-"+key;run="decision-"+key
             queue.append({**model_plan,"dataset_version":version,"previous_version":previous,
                           "objective":"decision-v1","run_id":run})
             selection[version]=span;previous=run
+    if completed_legacy_prefix is not None and [e["run_id"] for e in queue[:len(completed_legacy_prefix)]]!=list(completed_legacy_prefix):
+        fail("LEARNING_NATIVE_CONTINUOUS_PREFIX_INVALID")
     next_native_training([],lambda:queue)
     return {"queue":queue,"direct_sources_by_version":selection}
 

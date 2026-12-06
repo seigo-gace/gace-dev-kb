@@ -77,6 +77,27 @@ class PublicDecisionQueueTests(unittest.TestCase):
             next_native_training(done,lambda:q,interleaved=True,denied=sft[0]["dataset_version"])
         self.assertIsNone(next_native_training([],lambda:sft,interleaved=True,denied=sft[0]["dataset_version"]))
 
+    def test_continuous_migration_preserves_exact_prefix_and_all_remaining_rows(self):
+        import learning_asset_public_intake as intake
+        from learning_asset_contract import LearningAssetContractError
+        model={"target_model":"Qwen/Qwen3.5-4B","dev_holdout_digest":"b"*64}
+        source={"repo":intake.SARGEDEV_REPO,"revision":intake.SARGEDEV_REVISION,"file":"train.jsonl",
+                "file_sha256":intake.SARGEDEV_TRAIN_SHA256,"row_count":655806}
+        legacy=build_direct_decision_training_plan([source],model,16)
+        prefix=[e["run_id"] for e in legacy["queue"][:98]]
+        continuous=build_direct_decision_training_plan([source],model,16,completed_legacy_prefix=prefix)
+        self.assertEqual(continuous["queue"][:98],legacy["queue"][:98])
+        self.assertEqual(len(continuous["queue"]),99)
+        tail=continuous["queue"][-1]
+        self.assertEqual(tail["previous_version"],prefix[-1])
+        span=continuous["direct_sources_by_version"][tail["dataset_version"]]
+        self.assertEqual((span["row_start"],span["row_count"]),(1568,654238))
+        self.assertEqual(next_native_training(prefix,lambda:continuous["queue"]),tail)
+        self.assertEqual(sum(s["row_count"] for s in continuous["direct_sources_by_version"].values()),source["row_count"])
+        self.assertEqual(len(build_direct_decision_training_plan([source],model,16,completed_legacy_prefix=[])["queue"]),1)
+        with self.assertRaisesRegex(LearningAssetContractError,"CONTINUOUS_PREFIX"):
+            build_direct_decision_training_plan([source],model,16,completed_legacy_prefix=prefix[1:])
+
     def test_sargedev_train_only_and_existing_lineage(self):
         import learning_asset_public_intake as intake
         from learning_asset_contract import LearningAssetContractError
