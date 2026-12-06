@@ -1974,9 +1974,13 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         fields={"packet_digest","binding_sha256","dataset_version","dataset_digest","dev_holdout_digest",
                 "checkpoint_manifest_sha256","memory_reservation_bytes","params","rights_receipt_sha256"}
         decision=isinstance(job,dict) and isinstance(job.get("params"),dict) and job["params"].get("objective")=="decision-v1"
-        if not isinstance(job,dict) or (set(job)!=fields and not
-                (decision and job.get("dataset_version","").startswith("direct-native-decision-")
-                 and set(job)==fields-{"memory_reservation_bytes"})):
+        version=job.get("dataset_version","") if isinstance(job,dict) else ""
+        live_native=(isinstance(version,str) and
+            ((decision and version.startswith("direct-native-decision-")) or
+             (not decision and (version.startswith("native-education-") or
+                (version.startswith("direct-native-") and not version.startswith("direct-native-decision-"))))))
+        dynamic=isinstance(job,dict) and set(job)==fields-{"memory_reservation_bytes"}
+        if not isinstance(job,dict) or (set(job)!=fields and not (dynamic and live_native)):
             fail("LEARNING_FORMAL_JOB_BINDING")
         selected=read_selection(_json(_dump(job).encode()))
         selection_fields={"packet_digest","dataset_version","asset_ids","target_model","evaluation_snapshot_sha256","policy_revision"}
@@ -1985,6 +1989,8 @@ def create_formal_owner_readers(root: Path, *, read_selection, read_rights,
         if not isinstance(selected,dict) or set(selected) not in allowed or selected["packet_digest"]!=job["packet_digest"] or selected["dataset_version"]!=job["dataset_version"]:
             fail("LEARNING_FORMAL_JOB_SELECTION_MISMATCH")
         selection=_json(_dump(selected).encode())
+        if dynamic and selection["target_model"]!="Qwen/Qwen3.5-4B":
+            fail("LEARNING_FORMAL_JOB_BINDING")
         dev(job["dataset_version"],job["dev_holdout_digest"])
         value=selected_batch({k:v for k,v in selection.items() if k!="packet_digest"},job["dev_holdout_digest"])
         if (value["dataset_digest"]!=job["dataset_digest"] or
