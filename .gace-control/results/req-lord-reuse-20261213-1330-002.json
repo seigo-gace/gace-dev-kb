@@ -1,0 +1,579 @@
+{
+  "schema_version": "gace.kb.chat-result.v1",
+  "request_id": "req-lord-reuse-20261213-1330-002",
+  "action": "exact",
+  "status": "PASS",
+  "requested_by": "gpt-chat",
+  "requester_repository": "seigo-gace/debug-ai",
+  "requester_project": "Lord",
+  "requester_change_unit": "capability-reuse-audit",
+  "completed_at": "2026-12-13T04:36:38.283427Z",
+  "result": {
+    "knowledge_id": "dependency-graph-builder::code::source/index.js",
+    "parent_asset_id": "dependency-graph-builder",
+    "metadata": {
+      "schema_version": 1,
+      "knowledge_id": "dependency-graph-builder::code::source/index.js",
+      "parent_asset_id": "dependency-graph-builder",
+      "identity": {
+        "asset_id": "dependency-graph-builder",
+        "name": "Dependency Graph Builder",
+        "version": "0.1.0",
+        "asset_kind": "capability",
+        "symbol": "run"
+      },
+      "asset_kind": "capability",
+      "knowledge_kind": "code",
+      "name": "Dependency Graph Builder source/index.js",
+      "summary": "Dependency Graph Builderを1責務の独立Skillとして提供する。 | Dependency Graph Builder source/index.js | code",
+      "version": "0.1.0",
+      "data_class": "canonical",
+      "classification": {
+        "domains": [],
+        "layers": [
+          "Component"
+        ],
+        "languages": [
+          "JavaScript"
+        ],
+        "runtimes": [
+          "Node.js 22+"
+        ],
+        "tags": [
+          "gace",
+          "skill",
+          "minimal-module"
+        ]
+      },
+      "discovery": {
+        "summary": "Dependency Graph Builderを1責務の独立Skillとして提供する。",
+        "purpose": "Dependency Graph Builderを1責務の独立Skillとして提供する。",
+        "responsibility": "Dependency Graph Builderを1責務の独立Skillとして提供する。",
+        "capabilities": [],
+        "keywords": [
+          "dependency-graph-builder",
+          "dependency",
+          "graph",
+          "builder",
+          "builderを1責務の独立skillとして提供する",
+          "component",
+          "javascript",
+          "node.js",
+          "22+",
+          "gace",
+          "skill",
+          "minimal-module",
+          "single",
+          "responsibility",
+          "fail",
+          "closed",
+          "no",
+          "mutation",
+          "authority",
+          "capability",
+          "code",
+          "design",
+          "logic",
+          "architecture",
+          "test",
+          "#",
+          "purpose",
+          "fail-closed.",
+          "plain",
+          "object",
+          "input",
+          "output.",
+          "authority.",
+          "independent",
+          "component.",
+          "runtime",
+          "or",
+          "repository",
+          "ownership."
+        ],
+        "semantic_terms": [
+          "edges",
+          "nodes"
+        ]
+      },
+      "applicability": {
+        "use_when": [
+          "Use when the required call interface matches run({nodes=[],edges=[]})."
+        ],
+        "do_not_use_when": [],
+        "preconditions": [],
+        "required_context": [
+          "run({nodes=[],edges=[]})"
+        ],
+        "failure_conditions": [
+          "fail closed",
+          "Fail-closed.",
+          "run -> {status:\"BLOCKED\",graph:{}}"
+        ]
+      },
+      "contract": {
+        "status": "known",
+        "inputs": [
+          "run({nodes=[],edges=[]})"
+        ],
+        "outputs": [
+          "run -> {status:\"BLOCKED\",graph:{}}",
+          "run -> {status:invalid.length?'PARTIAL':'PASS',graph,invalid_edges:invalid}"
+        ],
+        "required_fields": [],
+        "optional_fields": [],
+        "error_behavior": "fail closed | Fail-closed. | run -> {status:\"BLOCKED\",graph:{}}",
+        "side_effects": null,
+        "mutation_authority": false
+      },
+      "composition": {
+        "depends_on": [],
+        "requires": [],
+        "recommended_before": [],
+        "recommended_after": [],
+        "complements": [],
+        "alternative_to": [],
+        "conflicts_with": [],
+        "supersedes": []
+      },
+      "implementation": {
+        "languages": [
+          "JavaScript"
+        ],
+        "runtimes": [
+          "Node.js 22+"
+        ],
+        "entrypoints": [
+          "source/index.js"
+        ],
+        "source_files": [
+          "source/index.js"
+        ],
+        "dependencies": []
+      },
+      "cases": [],
+      "relationships": [
+        {
+          "schema_version": 1,
+          "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::code::source/index.js",
+          "from": "dependency-graph-builder",
+          "relation": "contains",
+          "to": "dependency-graph-builder::code::source/index.js",
+          "verified": true,
+          "derivation": {
+            "type": "canonical-projection",
+            "derived_from": [
+              "source/index.js"
+            ]
+          }
+        }
+      ],
+      "verification": {
+        "status": "verified",
+        "normal_test": {
+          "passed": true,
+          "commands": [
+            "node --test tests/normal/skill.test.cjs"
+          ],
+          "expectedResults": [
+            "Recorded test result: passed=true."
+          ]
+        },
+        "user_test": {
+          "passed": true,
+          "commands": [
+            "node --test tests/user/integration.test.cjs"
+          ],
+          "expectedResults": [
+            "Recorded test result: passed=true."
+          ]
+        },
+        "verified_at": "2026-09-29T11:50:00+09:00",
+        "validation_boundary": "Only the checks explicitly recorded in evidence.json are represented as verified.",
+        "known_unverified": []
+      },
+      "provenance": {
+        "origin": {
+          "repository": "local-lab://chatgpt/skill-wave3",
+          "commit": "local-verified-2026-09-29-wave3"
+        },
+        "catalog": {
+          "repository": "seigo-gace/modular-catalog",
+          "commit": "68e7d643d0e6931e646fd8895d189fb4e1ee337d",
+          "asset_path": "assets/dependency-graph-builder",
+          "asset_id": "dependency-graph-builder"
+        }
+      },
+      "lifecycle": {
+        "status": "verified",
+        "introduced_version": "0.1.0",
+        "deprecated_at": null,
+        "superseded_by": null
+      },
+      "integrity": {
+        "asset_hash": "9efe33d5afbae1400551f5c58d90555695cad5e7fad4b6dea2a43e9009c2cfe0",
+        "meta_hash": "90dba6288428cd11d44dfa9191d40e18fb92ba44a26f867603b044d3cead87e2",
+        "manifest_algorithm": "sha256",
+        "files": [
+          {
+            "path": "architecture.md",
+            "size": 83,
+            "sha256": "2fc40d62d5a6776a5617ee6e09f0ce2902cf23470980b790759f5d90a3223b08"
+          },
+          {
+            "path": "design.md",
+            "size": 83,
+            "sha256": "c8ef0af8a5aec9839330da2e3a7fcf120d0a199b71ea0abd572e56dfcaa8aefd"
+          },
+          {
+            "path": "evidence.json",
+            "size": 377,
+            "sha256": "3768876d6f621951b738c0ac3349ca2a22570b8176295f6c45e34658d7e65e48"
+          },
+          {
+            "path": "logic.md",
+            "size": 71,
+            "sha256": "ea44502d6ea621b8dd04c897f1d0f82a95395cf2930eb760de2ca35048b7a1ba"
+          },
+          {
+            "path": "meta.json",
+            "size": 858,
+            "sha256": "551cbc676a83830fdda5800e0374fe412bb8b9d1214809c037133b2d355dd56b"
+          },
+          {
+            "path": "README.md",
+            "size": 72,
+            "sha256": "f4b5d6f692208f3f5b9af20653a7a3614c996b01010129115bd701803988b9c7"
+          },
+          {
+            "path": "source/index.js",
+            "size": 539,
+            "sha256": "dd6b8f7f30ef8d74f108f9d18c0a975240934b26a913296c38f21c72cc6400a5"
+          },
+          {
+            "path": "tests/normal/skill.test.cjs",
+            "size": 200,
+            "sha256": "cf8f308ff4d0cd35f70a2cc68daaf494f9ac012911127d07ceac042ca2fdb6d5"
+          },
+          {
+            "path": "tests/user/integration.test.cjs",
+            "size": 247,
+            "sha256": "c9fb12f5acd9d73713ba56345f2e9a5ca7ca1576e6142ba83db83dd42538de3d"
+          }
+        ],
+        "bundle_hash": "e6d22c439927473423998ba364ecc615950cc0fbfba50657460bc7d0b83df3de"
+      },
+      "asset_derivation": {
+        "canonical_sources": [
+          "meta.json",
+          "README.md",
+          "design.md",
+          "logic.md",
+          "architecture.md",
+          "evidence.json",
+          "manifest.json",
+          "source/",
+          "tests/"
+        ],
+        "derived_fields": [
+          {
+            "field": "identity.asset_kind",
+            "type": "deterministic-derived",
+            "source": "meta.tags contains skill",
+            "verified": false
+          },
+          {
+            "field": "reusability.asset_types",
+            "type": "deterministic-derived",
+            "source": "validated registered-asset contract: source/code + design.md + logic.md + architecture.md + normal/user tests; explicit meta tags/classification preserved",
+            "verified": false
+          },
+          {
+            "field": "reusability.five_v",
+            "type": "not-recorded",
+            "source": "meta.fiveV is not recorded",
+            "verified": false
+          },
+          {
+            "field": "discovery.keywords",
+            "type": "deterministic-derived",
+            "source": "meta + recorded reusable documents + reusable asset profile",
+            "verified": false
+          },
+          {
+            "field": "contract.mutation_authority",
+            "type": "deterministic-derived",
+            "source": "meta.constraints",
+            "verified": false
+          },
+          {
+            "field": "contract.required_fields",
+            "type": "not-recorded",
+            "source": "current structural projection does not infer field requiredness",
+            "verified": false
+          },
+          {
+            "field": "contract.optional_fields",
+            "type": "not-recorded",
+            "source": "current structural projection does not infer field optionality",
+            "verified": false
+          },
+          {
+            "field": "applicability.use_when",
+            "type": "deterministic-derived",
+            "source": "ast-grep observed input interface because meta.purpose is generic",
+            "verified": false
+          },
+          {
+            "field": "applicability.required_context",
+            "type": "deterministic-derived",
+            "source": "ast-grep exported function signatures",
+            "verified": false
+          },
+          {
+            "field": "applicability.failure_conditions",
+            "type": "deterministic-derived",
+            "source": "explicit failure statements + exact failure-bearing return expressions",
+            "verified": false
+          },
+          {
+            "field": "contract.status",
+            "type": "deterministic-derived",
+            "source": "ast-grep observed input/output interface + normal/user evidence PASS",
+            "verified": false
+          },
+          {
+            "field": "contract.error_behavior",
+            "type": "deterministic-derived",
+            "source": "explicit failure statements + exact failure-bearing return expressions",
+            "verified": false
+          },
+          {
+            "field": "identity.symbol",
+            "type": "deterministic-derived",
+            "source": "ast-grep exact export set from registered source/code files",
+            "verified": false
+          },
+          {
+            "field": "discovery.semantic_terms",
+            "type": "deterministic-derived",
+            "source": "ast-grep exported symbols + function parameters + imports/requires",
+            "verified": false
+          },
+          {
+            "field": "contract.inputs",
+            "type": "deterministic-derived",
+            "source": "ast-grep exported function signatures",
+            "verified": false
+          },
+          {
+            "field": "contract.outputs",
+            "type": "deterministic-derived",
+            "source": "ast-grep exact return expressions of exported functions",
+            "verified": false
+          }
+        ]
+      },
+      "unit_derivation": {
+        "type": "canonical-projection",
+        "derived_from": [
+          "source/index.js"
+        ],
+        "verified": true
+      },
+      "source_paths": [
+        "source/index.js"
+      ],
+      "content_status": "recorded",
+      "content": "\"use strict\";\nfunction run({nodes=[],edges=[]}){if(!Array.isArray(nodes)||!Array.isArray(edges))return{status:\"BLOCKED\",graph:{}};const ids=new Set(nodes.map(n=>typeof n==='string'?n:n.id).filter(Boolean)),graph={};for(const id of ids)graph[id]=[];const invalid=[];for(const e of edges){if(!e||!ids.has(e.from)||!ids.has(e.to)){invalid.push(e);continue;}graph[e.from].push(e.to);}for(const k in graph)graph[k]=[...new Set(graph[k])].sort();return{status:invalid.length?'PARTIAL':'PASS',graph,invalid_edges:invalid};}\nmodule.exports={run};\n",
+      "_gace": {
+        "type": "reusable_asset",
+        "repository": "seigo-gace/modular-catalog",
+        "commit": "68e7d643d0e6931e646fd8895d189fb4e1ee337d",
+        "summary": "Dependency Graph Builderを1責務の独立Skillとして提供する。 | Dependency Graph Builder source/index.js | code",
+        "cause": "",
+        "fix": "",
+        "validation": "status=verified; verifiedAt=2026-09-29T11:50:00+09:00; boundary=Only the checks explicitly recorded in evidence.json are represented as verified.; normal.passed=true; user.passed=true",
+        "source": "modulecatalog:seigo-gace/modular-catalog@68e7d643d0e6931e646fd8895d189fb4e1ee337d#assets/dependency-graph-builder::dependency-graph-builder::code::source/index.js"
+      }
+    },
+    "relationships": [
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::overview",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::overview",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "meta.json"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::readme",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::readme",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "README.md"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::design",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::design",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "design.md"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::logic",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::logic",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "logic.md"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::architecture",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::architecture",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "architecture.md"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::evidence",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::evidence",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "evidence.json"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::code::source/index.js",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::code::source/index.js",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "source/index.js"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::test::tests/normal/skill.test.cjs",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::test::tests/normal/skill.test.cjs",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "tests/normal/skill.test.cjs"
+          ]
+        }
+      },
+      {
+        "schema_version": 1,
+        "relationship_id": "dependency-graph-builder::contains::dependency-graph-builder::test::tests/user/integration.test.cjs",
+        "from": "dependency-graph-builder",
+        "relation": "contains",
+        "to": "dependency-graph-builder::test::tests/user/integration.test.cjs",
+        "verified": true,
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "tests/user/integration.test.cjs"
+          ]
+        }
+      }
+    ],
+    "cases": [
+      {
+        "schema_version": 1,
+        "case_id": "dependency-graph-builder::case::normal::skill.test.cjs",
+        "parent_asset_id": "dependency-graph-builder",
+        "case_type": "normal",
+        "scenario": null,
+        "input": null,
+        "expected": [
+          "Recorded test result: passed=true."
+        ],
+        "actual": null,
+        "result": "PASS",
+        "source_test": "tests/normal/skill.test.cjs",
+        "test_content": "const test=require('node:test'),a=require('node:assert/strict'),s=require('../../source');test('build graph',()=>a.deepEqual(s.run({nodes:['a','b'],edges:[{from:'a',to:'b'}]}).graph,{a:['b'],b:[]}));\n",
+        "extraction_status": "source-reference-only",
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "tests/normal/skill.test.cjs",
+            "evidence.json#/normal"
+          ],
+          "verified": true
+        }
+      },
+      {
+        "schema_version": 1,
+        "case_id": "dependency-graph-builder::case::user::integration.test.cjs",
+        "parent_asset_id": "dependency-graph-builder",
+        "case_type": "user",
+        "scenario": null,
+        "input": null,
+        "expected": [
+          "Recorded test result: passed=true."
+        ],
+        "actual": null,
+        "result": "PASS",
+        "source_test": "tests/user/integration.test.cjs",
+        "test_content": "const test=require('node:test'),a=require('node:assert/strict'),s=require('../../source');test('flags unknown node',()=>{const r=s.run({nodes:['api'],edges:[{from:'api',to:'db'}]});a.equal(r.status,'PARTIAL');a.equal(r.invalid_edges.length,1);});\n",
+        "extraction_status": "source-reference-only",
+        "derivation": {
+          "type": "canonical-projection",
+          "derived_from": [
+            "tests/user/integration.test.cjs",
+            "evidence.json#/user"
+          ],
+          "verified": true
+        }
+      }
+    ]
+  }
+}
